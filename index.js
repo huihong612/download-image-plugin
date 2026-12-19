@@ -1162,16 +1162,6 @@
   // ============================================================
   const HTML_TEMPLATE = `
     <div class="panel hidden" id="mz-panel">
-      <div class="top">
-        <input id="mz-regex" class="regex-input" type="text" spellcheck="false" placeholder="正则表达式，默认 .*" />
-        <div class="btn-row">
-          <button id="mz-match" class="btn" type="button">正向匹配</button>
-          <button id="mz-reverse" class="btn" type="button">反向推导</button>
-          <button id="mz-save" class="btn" type="button">保存配置</button>
-          <button id="mz-close" class="btn" type="button">关闭窗口</button>
-        </div>
-      </div>
- 
       <div class="middle">
         <div class="list-wrap" id="mz-list-wrap">
           <div class="list" id="mz-list"></div>
@@ -1209,8 +1199,79 @@
     </div>
   `;
 
+  class MainPanelHeader {
+    #element;
+    #regexInput;
+    #listeners = new Map();
+
+    constructor() {
+      this.#element = this.#createElement();
+      this.#regexInput = this.#element.querySelector('#mz-regex');
+      this.#element.addEventListener('click', this.#onClick.bind(this));
+
+      const savedRegex = lsGet(REGEX_KEY_PREFIX + getOrigin(), null);
+      this.setRegex(savedRegex != null ? savedRegex : '.*');
+    }
+
+    get element() {
+      return this.#element;
+    }
+
+    getRegex() {
+      return this.#regexInput.value;
+    }
+
+    setRegex(value) {
+      this.#regexInput.value = String(value == null ? '' : value);
+    }
+
+    on(eventName, listener) {
+      if (typeof listener !== 'function') {
+        throw new TypeError('事件监听器必须是函数');
+      }
+      if (!this.#listeners.has(eventName)) this.#listeners.set(eventName, new Set());
+      this.#listeners.get(eventName).add(listener);
+      return this;
+    }
+
+    #createElement() {
+      const container = document.createElement('div');
+      container.innerHTML = `
+        <div class="top">
+          <input id="mz-regex" class="regex-input" type="text" spellcheck="false" placeholder="正则表达式，默认 .*" />
+          <div class="btn-row">
+            <button id="mz-match" class="btn" type="button">正向匹配</button>
+            <button id="mz-reverse" class="btn" type="button">反向推导</button>
+            <button id="mz-save" class="btn" type="button">保存配置</button>
+            <button id="mz-close" class="btn" type="button">关闭窗口</button>
+          </div>
+        </div>
+      `.trim();
+      return container.firstElementChild;
+    }
+
+    #emit(eventName, detail) {
+      const listeners = this.#listeners.get(eventName);
+      if (!listeners) return;
+      const event = { type: eventName, target: this, detail: detail };
+      Array.from(listeners).forEach((listener) => listener(event));
+    }
+
+    #onClick(event) {
+      const button = event.target.closest && event.target.closest('button');
+      if (!button || !this.#element.contains(button)) return;
+
+      const detail = { regex: this.getRegex() };
+      if (button.id === 'mz-match') this.#emit('positiveMatch', detail);
+      else if (button.id === 'mz-reverse') this.#emit('reverseDerive', detail);
+      else if (button.id === 'mz-close') this.#emit('close');
+      else if (button.id === 'mz-save') this.#emit('saveRegex', detail);
+    }
+  }
+
   class MainPanel {
     #element;
+    #header;
     #downloader;
     #refs;
     #resources = [];
@@ -1221,8 +1282,9 @@
       this.#downloader = downloader;
       this.#resources = state.resources;
       this.#element = this.#createElement();
+      this.#header = new MainPanelHeader();
+      this.#element.prepend(this.#header.element);
       this.#refs = {
-        regexInput: this.#element.querySelector('#mz-regex'),
         concurrencySelect: this.#element.querySelector('#mz-concurrency'),
         list: this.#element.querySelector('#mz-list'),
         pageInfo: this.#element.querySelector('#mz-page-info'),
@@ -1240,8 +1302,10 @@
         downloadArea: this.#element.querySelector('#mz-download-area')
       };
       this.#element.addEventListener('click', this.#onClick.bind(this));
-      const savedRegex = lsGet(REGEX_KEY_PREFIX + getOrigin(), null);
-      this.#setRegex(savedRegex != null ? savedRegex : '.*');
+      this.#header.on('positiveMatch', (event) => this.#match(event.detail.regex));
+      this.#header.on('reverseDerive', () => this.#reverseDerive());
+      this.#header.on('saveRegex', (event) => this.#saveRegex(event.detail.regex));
+      this.#header.on('close', () => this.toggle());
       this.#setStatus('尚未加载资源，请点击重新加载。');
       this.#updateStats();
       this.#renderList();
@@ -1256,18 +1320,23 @@
       if (isNaN(concurrency)) concurrency = 3;
       concurrency = Math.min(5, Math.max(1, concurrency));
       return {
-        regex: this.#refs.regexInput.value,
         concurrency: concurrency
       };
-    }
-
-    #setRegex(value) {
-      this.#refs.regexInput.value = String(value == null ? '' : value);
     }
 
     #setStatus(text, isError) {
       this.#refs.status.textContent = text;
       this.#refs.status.classList.toggle('error', !!isError);
+    }
+
+    #saveRegex(regex) {
+      const key = REGEX_KEY_PREFIX + getOrigin();
+      if (lsSet(key, regex)) {
+        this.#setStatus('正则表达式已保存');
+      } else {
+        addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
+        this.#setStatus('保存失败：localStorage 不可用', true);
+      }
     }
 
     #setDownloading(downloading) {
@@ -1536,10 +1605,6 @@
 
       const button = target.closest('button');
       if (!button || !this.#element.contains(button)) return;
-      if (button.id === 'mz-close') {
-        this.toggle();
-        return;
-      }
       if (button.id === 'mz-prev') {
         this.#changePage(-1);
         return;
@@ -1549,15 +1614,12 @@
         return;
       }
 
-      if (button.id === 'mz-match') this.#match();
-      else if (button.id === 'mz-reverse') this.#reverseDerive();
-      else if (button.id === 'mz-save') this.#saveRegex();
-      else if (button.id === 'mz-reload') this.#reloadResources();
+      if (button.id === 'mz-reload') this.#reloadResources();
       else if (button.id === 'mz-download') this.#downloadSelected();
       else if (button.id === 'mz-retry-failed') this.#retryFailed();
     }
 
-    #match() {
+    #match(regex) {
       if (this.#downloading) {
         this.#setStatus('下载任务进行中，请稍候', true);
         return;
@@ -1565,7 +1627,7 @@
 
       let re;
       try {
-        re = new RegExp('^(?:' + this.#getState().regex + ')$');
+        re = new RegExp('^(?:' + regex + ')$');
       } catch (err) {
         addDiagnostic('正则筛选', '正则表达式异常', { result: '失败' });
         this.#setStatus(
@@ -1595,7 +1657,7 @@
       }
 
       try {
-        this.#setRegex(regexDeriver.derive(selected.map((resource) => resource.normalizedUrl)));
+        this.#header.setRegex(regexDeriver.derive(selected.map((resource) => resource.normalizedUrl)));
         this.#setStatus('已生成正则并回填输入框，请点击正向匹配');
       } catch (err) {
         addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
@@ -1603,16 +1665,6 @@
             '反向推导失败：' + (err && err.message ? err.message : '未知错误'),
             true
         );
-      }
-    }
-
-    #saveRegex() {
-      const key = REGEX_KEY_PREFIX + getOrigin();
-      if (lsSet(key, this.#getState().regex)) {
-        this.#setStatus('正则表达式已保存');
-      } else {
-        addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
-        this.#setStatus('保存失败：localStorage 不可用', true);
       }
     }
 
