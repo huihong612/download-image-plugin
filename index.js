@@ -96,7 +96,7 @@
    * 注意：需求禁止生成结果包含 "|"，因此对 "|" 使用 \x7c 表示。
    */
   function escapeRegExp(str) {
-    return String(str).replace(/[.*+?^${}()|[\]\\|]/g, (ch) => {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, (ch) => {
       if (ch === '|') return '\\x7c';
       return '\\' + ch;
     });
@@ -536,6 +536,7 @@
     for (let n = 0; n < 256; n++) {
       let c = n;
       for (let k = 0; k < 8; k++) {
+        // noinspection JSBitwiseOperatorUsage
         c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
       }
       table[n] = c >>> 0;
@@ -769,6 +770,8 @@
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const controller = new AbortController();
       let timedOut = false;
+      let failure = null;
+      let buffer = null;
       const timer = setTimeout(() => {
         timedOut = true;
         controller.abort();
@@ -783,69 +786,67 @@
         });
 
         if (!response.ok) {
-          const err = new Error('HTTP ' + response.status);
-          err.httpStatus = response.status;
-          throw err;
-        }
-
-        const buffer = await response.arrayBuffer();
-        if (!res.ext) {
-          const bytes = new Uint8Array(buffer);
-          res.ext = getExtensionFromContentType(response.headers.get('Content-Type')) ||
-              getExtensionFromImageData(bytes);
+          failure = { httpStatus: response.status };
+        } else {
+          buffer = await response.arrayBuffer();
           if (!res.ext) {
-            const err = new Error('无法识别的图片格式');
-            err.name = 'UnsupportedImageTypeError';
-            throw err;
+            const bytes = new Uint8Array(buffer);
+            res.ext = getExtensionFromContentType(response.headers.get('Content-Type')) ||
+                getExtensionFromImageData(bytes);
+            if (!res.ext) {
+              failure = { name: 'UnsupportedImageTypeError' };
+            }
           }
         }
-        clearTimeout(timer);
-        return { ok: true, buffer: buffer };
       } catch (err) {
-        clearTimeout(timer);
-
-        let errorType;
-        let httpStatus = null;
-
-        if (timedOut || (err && err.name === 'AbortError')) {
-          errorType = '下载超时';
-        } else if (err && err.httpStatus) {
-          errorType = 'HTTP 请求失败';
-          httpStatus = err.httpStatus;
-        } else if (err && err.name === 'UnsupportedImageTypeError') {
-          errorType = '不支持或无法识别的图片格式';
-        } else if (err && err.name === 'TypeError') {
-          // 浏览器无法准确区分 CORS 与其他网络错误，不伪造具体原因
-          errorType = '网络访问异常';
-        } else {
-          errorType = '图片数据读取异常';
-        }
-
-        const isLast = attempt === maxAttempts - 1;
-
-        taskErrors.push({
-          time: nowIso(),
-          stage: '下载',
-          url: res.normalizedUrl,
-          type: errorType,
-          httpStatus: httpStatus,
-          retryCount: attempt,
-          result: isLast ? '失败' : '将重试'
-        });
-
-        if (isLast) {
-          return {
-            ok: false,
-            errorType: errorType,
-            httpStatus: httpStatus,
-            attempts: attempt + 1
-          };
-        }
-
-        await sleep(500 * (attempt + 1));
+        failure = err;
       } finally {
         clearTimeout(timer);
       }
+
+      if (!failure) {
+        return { ok: true, buffer: buffer };
+      }
+
+      let errorType;
+      let httpStatus = null;
+
+      if (timedOut || (failure && failure.name === 'AbortError')) {
+        errorType = '下载超时';
+      } else if (failure && failure.httpStatus) {
+        errorType = 'HTTP 请求失败';
+        httpStatus = failure.httpStatus;
+      } else if (failure && failure.name === 'UnsupportedImageTypeError') {
+        errorType = '不支持或无法识别的图片格式';
+      } else if (failure && failure.name === 'TypeError') {
+        // 浏览器无法准确区分 CORS 与其他网络错误，不伪造具体原因
+        errorType = '网络访问异常';
+      } else {
+        errorType = '图片数据读取异常';
+      }
+
+      const isLast = attempt === maxAttempts - 1;
+
+      taskErrors.push({
+        time: nowIso(),
+        stage: '下载',
+        url: res.normalizedUrl,
+        type: errorType,
+        httpStatus: httpStatus,
+        retryCount: attempt,
+        result: isLast ? '失败' : '将重试'
+      });
+
+      if (isLast) {
+        return {
+          ok: false,
+          errorType: errorType,
+          httpStatus: httpStatus,
+          attempts: attempt + 1
+        };
+      }
+
+      await sleep(500 * (attempt + 1));
     }
 
     return { ok: false, errorType: '未知错误', attempts: maxAttempts };
@@ -1122,8 +1123,7 @@
 
     try {
       const urls = selected.map((r) => r.normalizedUrl);
-      const regex = deriveRegex(urls);
-      ui.regexInput.value = regex;
+      ui.regexInput.value = deriveRegex(urls);
       setStatus('已生成正则并回填输入框，请点击正向匹配');
     } catch (err) {
       addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
