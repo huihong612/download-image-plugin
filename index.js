@@ -21,7 +21,6 @@
   const REGEX_KEY_PREFIX = 'manga_zip_regex_';
   const BALL_POS_KEY = 'manga_zip_ball_pos';
   const SUPPORTED_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'ico']);
-  const PAGE_SIZE = 100;
   const FETCH_TIMEOUT = 30000;
   const MAX_RETRIES = 2;
   const MAX_DIAGNOSTICS = 300;
@@ -1163,14 +1162,6 @@
   const HTML_TEMPLATE = `
     <div class="panel hidden" id="mz-panel">
       <div class="middle">
-        <div class="list-wrap" id="mz-list-wrap">
-          <div class="list" id="mz-list"></div>
-        </div>
-        <div class="pager">
-          <button id="mz-prev" class="btn" type="button">上一页</button>
-          <span id="mz-page-info" class="page-info">0 / 0</span>
-          <button id="mz-next" class="btn" type="button">下一页</button>
-        </div>
       </div>
  
       <div class="bottom">
@@ -1269,174 +1260,93 @@
     }
   }
 
-  class MainPanel {
+  class ResourceList {
     #element;
-    #header;
-    #downloader;
-    #refs;
+    #list;
     #resources = [];
-    #page = 0;
-    #downloading = false;
+    #listeners = new Map();
 
-    constructor(downloader) {
-      this.#downloader = downloader;
-      this.#resources = state.resources;
+    constructor() {
       this.#element = this.#createElement();
-      this.#header = new MainPanelHeader();
-      this.#element.prepend(this.#header.element);
-      this.#refs = {
-        concurrencySelect: this.#element.querySelector('#mz-concurrency'),
-        list: this.#element.querySelector('#mz-list'),
-        pageInfo: this.#element.querySelector('#mz-page-info'),
-        prevButton: this.#element.querySelector('#mz-prev'),
-        nextButton: this.#element.querySelector('#mz-next'),
-        reloadButton: this.#element.querySelector('#mz-reload'),
-        downloadButton: this.#element.querySelector('#mz-download'),
-        retryFailedButton: this.#element.querySelector('#mz-retry-failed'),
-        total: this.#element.querySelector('#mz-total'),
-        selected: this.#element.querySelector('#mz-selected'),
-        progress: this.#element.querySelector('#mz-progress'),
-        failures: this.#element.querySelector('#mz-fail'),
-        pack: this.#element.querySelector('#mz-pack'),
-        status: this.#element.querySelector('#mz-status'),
-        downloadArea: this.#element.querySelector('#mz-download-area')
-      };
+      this.#list = this.#element.querySelector('.list');
       this.#element.addEventListener('click', this.#onClick.bind(this));
-      this.#header.on('positiveMatch', (event) => this.#match(event.detail.regex));
-      this.#header.on('reverseDerive', () => this.#reverseDerive());
-      this.#header.on('saveRegex', (event) => this.#saveRegex(event.detail.regex));
-      this.#header.on('close', () => this.toggle());
-      this.#setStatus('尚未加载资源，请点击重新加载。');
-      this.#updateStats();
-      this.#renderList();
     }
 
     get element() {
       return this.#element;
     }
 
-    #getState() {
-      let concurrency = parseInt(this.#refs.concurrencySelect.value, 10);
-      if (isNaN(concurrency)) concurrency = 3;
-      concurrency = Math.min(5, Math.max(1, concurrency));
-      return {
-        concurrency: concurrency
-      };
-    }
+    load(resources) {
+      this.#resources = Array.isArray(resources) ? resources : [];
+      this.#list.innerHTML = '';
 
-    #setStatus(text, isError) {
-      this.#refs.status.textContent = text;
-      this.#refs.status.classList.toggle('error', !!isError);
-    }
-
-    #saveRegex(regex) {
-      const key = REGEX_KEY_PREFIX + getOrigin();
-      if (lsSet(key, regex)) {
-        this.#setStatus('正则表达式已保存');
+      if (this.#resources.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '尚未加载资源，请点击重新加载。';
+        this.#list.appendChild(empty);
       } else {
-        addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
-        this.#setStatus('保存失败：localStorage 不可用', true);
+        const fragment = document.createDocumentFragment();
+        for (let i = 0; i < this.#resources.length; i++) {
+          fragment.appendChild(this.#createItemElement(this.#resources[i], i));
+          renderDOMElementHighlight(i);
+        }
+        this.#list.appendChild(fragment);
       }
     }
 
-    #setDownloading(downloading) {
-      this.#downloading = downloading;
-      this.#refs.downloadButton.disabled = downloading;
-      this.#setReloadDisabled(downloading);
-      this.#updateStats();
+    getItems() {
+      return this.#resources;
     }
 
-    #setReloadDisabled(disabled) {
-      this.#refs.reloadButton.disabled = disabled;
+    getSelectedItems() {
+      return this.#resources.filter((resource) => resource.selected);
     }
 
-    #setDownloadProgress(done, total) {
-      this.#refs.progress.textContent = '下载进度：已下载 ' + done + '/' + total;
-    }
-
-    #setFailureCount(count) {
-      this.#refs.failures.textContent = '失败：' + count;
-    }
-
-    #setPackProgress(text) {
-      this.#refs.pack.textContent = text;
-    }
-
-    #renderDownloadLink(url, name) {
-      this.#refs.downloadArea.innerHTML = '';
-
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = name;
-      link.textContent = '下载 ZIP：' + name;
-      link.className = 'download-link';
-      this.#refs.downloadArea.appendChild(link);
-
-      try {
-        link.click();
-      } catch (e) {}
-    }
-
-    #updateStats() {
-      let selectedCount = 0;
-      let failedCount = 0;
-      for (let i = 0; i < this.#resources.length; i++) {
-        const resource = this.#resources[i];
-        if (resource.selected) selectedCount++;
-        if (resource.downloadStatus === 'failed') failedCount++;
+    on(eventName, listener) {
+      if (typeof listener !== 'function') {
+        throw new TypeError('事件监听器必须是函数');
       }
-
-      this.#refs.total.textContent = '总数：' + this.#resources.length;
-      this.#refs.selected.textContent = '已选：' + selectedCount;
-      this.#refs.failures.textContent = '失败：' + failedCount;
-      this.#refs.retryFailedButton.disabled = this.#downloading || failedCount === 0;
-      this.#refs.retryFailedButton.textContent = failedCount > 0
-          ? '重试失败(' + failedCount + ')'
-          : '重试失败';
+      if (!this.#listeners.has(eventName)) this.#listeners.set(eventName, new Set());
+      this.#listeners.get(eventName).add(listener);
+      return this;
     }
 
-    toggle() {
-      this.#element.classList.toggle('hidden');
+    updateItemStatus(resource) {
+      const item = this.#list.querySelector('.item[data-id="' + resource.index + '"]');
+      if (!item) return;
+
+      let stateEl = item.querySelector('.state');
+      if (!stateEl) {
+        stateEl = document.createElement('span');
+        stateEl.className = 'state';
+        item.appendChild(stateEl);
+      }
+      this.#renderDownloadStatus(stateEl, resource.downloadStatus);
+
+      let retry = item.querySelector('.retry-btn');
+      if (resource.downloadStatus === 'failed') {
+        if (!retry) {
+          retry = document.createElement('button');
+          retry.className = 'retry-btn';
+          retry.type = 'button';
+          retry.dataset.retryIndex = String(resource.index);
+          retry.textContent = '重试';
+          item.appendChild(retry);
+        }
+      } else if (retry) {
+        retry.remove();
+      }
     }
 
     #createElement() {
       const container = document.createElement('div');
-      container.innerHTML = HTML_TEMPLATE.trim();
+      container.innerHTML = `
+        <div class="list-wrap">
+          <div class="list"></div>
+        </div>
+      `.trim();
       return container.firstElementChild;
-    }
-
-    #renderList() {
-      const total = this.#resources.length;
-      const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
-      if (this.#page >= totalPages) this.#page = totalPages - 1;
-      if (this.#page < 0) this.#page = 0;
-
-      this.#refs.list.innerHTML = '';
-
-      if (total === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = '尚未加载资源，请点击重新加载。';
-        this.#refs.list.appendChild(empty);
-      } else {
-        const start = this.#page * PAGE_SIZE;
-        const end = Math.min(total, start + PAGE_SIZE);
-        const fragment = document.createDocumentFragment();
-
-        for (let i = start; i < end; i++) {
-          fragment.appendChild(this.#createItemElement(this.#resources[i], i));
-          renderDOMElementHighlight(i);
-        }
-
-        this.#refs.list.appendChild(fragment);
-      }
-
-      this.#refs.pageInfo.textContent = total === 0
-          ? '0 / 0'
-          : (this.#page + 1) + ' / ' + totalPages;
-      this.#refs.prevButton.disabled = this.#page <= 0;
-      this.#refs.nextButton.disabled = this.#page >= totalPages - 1 || total === 0;
     }
 
     #createItemElement(resource, index) {
@@ -1534,55 +1444,168 @@
       }
     }
 
-    #updateItemStatus(resource) {
-      const item = this.#refs.list.querySelector('.item[data-id="' + resource.index + '"]');
-      if (!item) return;
-
-      let stateEl = item.querySelector('.state');
-      if (!stateEl) {
-        stateEl = document.createElement('span');
-        stateEl.className = 'state';
-        item.appendChild(stateEl);
-      }
-      this.#renderDownloadStatus(stateEl, resource.downloadStatus);
-
-      let retry = item.querySelector('.retry-btn');
-      if (resource.downloadStatus === 'failed') {
-        if (!retry) {
-          retry = document.createElement('button');
-          retry.className = 'retry-btn';
-          retry.type = 'button';
-          retry.dataset.retryIndex = String(resource.index);
-          retry.textContent = '重试';
-          item.appendChild(retry);
-        }
-      } else if (retry) {
-        retry.remove();
-      }
+    #emit(eventName, detail) {
+      const listeners = this.#listeners.get(eventName);
+      if (!listeners) return;
+      Array.from(listeners).forEach((listener) => listener(detail));
     }
 
-    #selectResource(index) {
+    #onClick(event) {
+      const target = event.target;
+      if (!target || !target.closest) return;
+
+      if (target.closest('button')) return;
+
+      const item = target.closest('.item');
+      if (!item || !this.#element.contains(item)) return;
+      const index = Number(item.dataset.id);
       const resource = this.#resources[index];
       if (!resource) return;
 
       resource.selected = !resource.selected;
-      const item = this.#refs.list.querySelector('.item[data-id="' + index + '"]');
-      if (item) {
-        item.classList.toggle('selected', resource.selected);
-        const check = item.querySelector('.check');
-        if (check) check.textContent = resource.selected ? '✓' : '';
-      }
+      item.classList.toggle('selected', resource.selected);
+      const check = item.querySelector('.check');
+      if (check) check.textContent = resource.selected ? '✓' : '';
       renderDOMElementHighlight(index);
+      this.#emit('selection', this.getSelectedItems());
+    }
+  }
+
+  class MainPanel {
+    #element;
+    #header;
+    #resourceList;
+    #downloader;
+    #refs;
+    #downloading = false;
+
+    constructor(downloader) {
+      this.#downloader = downloader;
+      this.#element = this.#createElement();
+      this.#header = new MainPanelHeader();
+      this.#element.prepend(this.#header.element);
+      this.#refs = {
+        middle: this.#element.querySelector('.middle'),
+        concurrencySelect: this.#element.querySelector('#mz-concurrency'),
+        reloadButton: this.#element.querySelector('#mz-reload'),
+        downloadButton: this.#element.querySelector('#mz-download'),
+        retryFailedButton: this.#element.querySelector('#mz-retry-failed'),
+        total: this.#element.querySelector('#mz-total'),
+        selected: this.#element.querySelector('#mz-selected'),
+        progress: this.#element.querySelector('#mz-progress'),
+        failures: this.#element.querySelector('#mz-fail'),
+        pack: this.#element.querySelector('#mz-pack'),
+        status: this.#element.querySelector('#mz-status'),
+        downloadArea: this.#element.querySelector('#mz-download-area')
+      };
+      this.#resourceList = new ResourceList();
+      this.#refs.middle.appendChild(this.#resourceList.element);
+      this.#resourceList.on('selection', () => this.#updateStats());
+      this.#element.addEventListener('click', this.#onClick.bind(this));
+      this.#header.on('positiveMatch', (event) => this.#match(event.detail.regex));
+      this.#header.on('reverseDerive', () => this.#reverseDerive());
+      this.#header.on('saveRegex', (event) => this.#saveRegex(event.detail.regex));
+      this.#header.on('close', () => this.toggle());
+      this.#resourceList.load(state.resources);
+      this.#setStatus('尚未加载资源，请点击重新加载。');
       this.#updateStats();
     }
 
-    #changePage(amount) {
-      const totalPages = Math.max(1, Math.ceil(this.#resources.length / PAGE_SIZE));
-      const nextPage = Math.min(totalPages - 1, Math.max(0, this.#page + amount));
-      if (nextPage === this.#page) return;
-      this.#page = nextPage;
-      this.#renderList();
+    get element() {
+      return this.#element;
     }
+
+    #getState() {
+      let concurrency = parseInt(this.#refs.concurrencySelect.value, 10);
+      if (isNaN(concurrency)) concurrency = 3;
+      concurrency = Math.min(5, Math.max(1, concurrency));
+      return {
+        concurrency: concurrency
+      };
+    }
+
+    #setStatus(text, isError) {
+      this.#refs.status.textContent = text;
+      this.#refs.status.classList.toggle('error', !!isError);
+    }
+
+    #saveRegex(regex) {
+      const key = REGEX_KEY_PREFIX + getOrigin();
+      if (lsSet(key, regex)) {
+        this.#setStatus('正则表达式已保存');
+      } else {
+        addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
+        this.#setStatus('保存失败：localStorage 不可用', true);
+      }
+    }
+
+    #setDownloading(downloading) {
+      this.#downloading = downloading;
+      this.#refs.downloadButton.disabled = downloading;
+      this.#setReloadDisabled(downloading);
+      this.#updateStats();
+    }
+
+    #setReloadDisabled(disabled) {
+      this.#refs.reloadButton.disabled = disabled;
+    }
+
+    #setDownloadProgress(done, total) {
+      this.#refs.progress.textContent = '下载进度：已下载 ' + done + '/' + total;
+    }
+
+    #setFailureCount(count) {
+      this.#refs.failures.textContent = '失败：' + count;
+    }
+
+    #setPackProgress(text) {
+      this.#refs.pack.textContent = text;
+    }
+
+    #renderDownloadLink(url, name) {
+      this.#refs.downloadArea.innerHTML = '';
+
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.textContent = '下载 ZIP：' + name;
+      link.className = 'download-link';
+      this.#refs.downloadArea.appendChild(link);
+
+      try {
+        link.click();
+      } catch (e) {}
+    }
+
+    #updateStats() {
+      const resources = this.#resourceList.getItems();
+      const selectedCount = this.#resourceList.getSelectedItems().length;
+      let failedCount = 0;
+      for (let i = 0; i < resources.length; i++) {
+        const resource = resources[i];
+        if (resource.downloadStatus === 'failed') failedCount++;
+      }
+
+      this.#refs.total.textContent = '总数：' + resources.length;
+      this.#refs.selected.textContent = '已选：' + selectedCount;
+      this.#refs.failures.textContent = '失败：' + failedCount;
+      this.#refs.retryFailedButton.disabled = this.#downloading || failedCount === 0;
+      this.#refs.retryFailedButton.textContent = failedCount > 0
+          ? '重试失败(' + failedCount + ')'
+          : '重试失败';
+    }
+
+    toggle() {
+      this.#element.classList.toggle('hidden');
+    }
+
+    #createElement() {
+      const container = document.createElement('div');
+      container.innerHTML = HTML_TEMPLATE.trim();
+      return container.firstElementChild;
+    }
+
+
 
     #onClick(event) {
       const target = event.target;
@@ -1590,30 +1613,13 @@
 
       const retryButton = target.closest('.retry-btn');
       if (retryButton && this.#element.contains(retryButton)) {
-        event.stopPropagation();
         const index = Number(retryButton.dataset.retryIndex);
         if (!isNaN(index)) this.#retrySingle(index);
         return;
       }
 
-      const item = target.closest('.item');
-      if (item && this.#element.contains(item)) {
-        const index = Number(item.dataset.id);
-        if (!isNaN(index)) this.#selectResource(index);
-        return;
-      }
-
       const button = target.closest('button');
       if (!button || !this.#element.contains(button)) return;
-      if (button.id === 'mz-prev') {
-        this.#changePage(-1);
-        return;
-      }
-      if (button.id === 'mz-next') {
-        this.#changePage(1);
-        return;
-      }
-
       if (button.id === 'mz-reload') this.#reloadResources();
       else if (button.id === 'mz-download') this.#downloadSelected();
       else if (button.id === 'mz-retry-failed') this.#retryFailed();
@@ -1638,19 +1644,20 @@
       }
 
       let matched = 0;
-      for (let i = 0; i < this.#resources.length; i++) {
-        const resource = this.#resources[i];
+      const resources = this.#resourceList.getItems();
+      for (let i = 0; i < resources.length; i++) {
+        const resource = resources[i];
         resource.selected = re.test(resource.normalizedUrl);
         if (resource.selected) matched++;
       }
 
-      this.#renderList();
+      this.#resourceList.load(resources);
       this.#updateStats();
       this.#setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
     }
 
     #reverseDerive() {
-      const selected = this.#resources.filter((resource) => resource.selected);
+      const selected = this.#resourceList.getSelectedItems();
       if (!selected.length) {
         this.#setStatus('请先选择图片，再进行反向推导', true);
         return;
@@ -1679,12 +1686,10 @@
       try {
         await yieldToUI();
         await scanPage();
-        this.#resources = state.resources;
-        this.#page = 0;
-        this.#renderList();
+        this.#resourceList.load(state.resources);
         this.#updateStats();
         this.#setStatus(
-            '已重新加载，资源池共 ' + this.#resources.length +
+            '已重新加载，资源池共 ' + state.resources.length +
             ' 张图片。请点击正向匹配进行筛选。'
         );
       } catch (err) {
@@ -1700,7 +1705,7 @@
 
     async #downloadSelected() {
       if (this.#downloading) return;
-      const selected = this.#resources.filter((resource) => resource.selected);
+      const selected = this.#resourceList.getSelectedItems();
       if (!selected.length) {
         this.#setStatus('请先选择要下载的图片', true);
         return;
@@ -1710,7 +1715,7 @@
 
     async #retryFailed() {
       if (this.#downloading) return;
-      const failed = this.#resources.filter((resource) => resource.downloadStatus === 'failed');
+      const failed = this.#resourceList.getItems().filter((resource) => resource.downloadStatus === 'failed');
       if (!failed.length) {
         this.#setStatus('没有失败项目', true);
         return;
@@ -1720,7 +1725,7 @@
 
     async #retrySingle(index) {
       if (this.#downloading) return;
-      const resource = this.#resources[index];
+      const resource = this.#resourceList.getItems()[index];
       if (!resource) return;
       if (resource.downloadStatus !== 'failed') {
         this.#setStatus('该图片当前不是失败状态', true);
@@ -1747,7 +1752,7 @@
       this.#setStatus('开始下载 ' + total + ' 张图片...');
       this.#setDownloadProgress(0, total);
       this.#setPackProgress('打包进度：等待');
-      this.#renderList();
+      this.#resourceList.load(this.#resourceList.getItems());
       this.#updateStats();
 
       try {
@@ -1765,7 +1770,7 @@
               }
               this.#setDownloadProgress(progress.done, progress.total);
               this.#setFailureCount(progress.failCount);
-              this.#updateItemStatus(resource);
+              this.#resourceList.updateItemStatus(resource);
               this.#updateStats();
             }
         );
@@ -1784,7 +1789,7 @@
           startTime: startTime,
           endTime: new Date(),
           origin: getOrigin(),
-          poolTotal: this.#resources.length,
+          poolTotal: this.#resourceList.getItems().length,
           selectedCount: total,
           successCount: downloadResult.successCount,
           failCount: downloadResult.failCount,
@@ -1829,7 +1834,7 @@
         this.#setPackProgress('打包进度：失败');
       } finally {
         this.#setDownloading(false);
-        this.#renderList();
+        this.#resourceList.load(this.#resourceList.getItems());
         this.#updateStats();
       }
     }
@@ -1902,7 +1907,7 @@
       border: 1px solid #aaa;
       font: inherit;
     }
-    .btn-row, .btn-grid, .pager { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .btn-row, .btn-grid { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .btn-row { margin-top: 6px; }
     .btn-grid { margin-bottom: 6px; }
     .btn {
@@ -1970,8 +1975,6 @@
       background: #fff;
       cursor: pointer;
     }
-    .pager { flex: 0 0 auto; justify-content: center; padding: 5px 8px; border-top: 1px solid #ddd; }
-    .page-info { min-width: 60px; color: #666; text-align: center; }
     .bottom { border-top: 1px solid #ddd; }
     .concurrency-label { display: inline-flex; align-items: center; gap: 4px; color: #555; font-size: 12px; }
     .concurrency-label select { padding: 3px 4px; border: 1px solid #aaa; background: #fff; }
