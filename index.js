@@ -11,7 +11,7 @@
 // @license      MIT
 // ==/UserScript==
 
-(function () {
+(() => {
   'use strict';
 
   // ============================================================
@@ -52,15 +52,11 @@
   }
 
   function sleep(ms) {
-    return new Promise(function (resolve) {
-      setTimeout(resolve, ms);
-    });
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function yieldToUI() {
-    return new Promise(function (resolve) {
-      setTimeout(resolve, 0);
-    });
+    return new Promise((resolve) => setTimeout(resolve, 0));
   }
 
   function clamp(v, min, max) {
@@ -100,7 +96,7 @@
    * 注意：需求禁止生成结果包含 "|"，因此对 "|" 使用 \x7c 表示。
    */
   function escapeRegExp(str) {
-    return String(str).replace(/[.*+?^${}()|[\]\\|]/g, function (ch) {
+    return String(str).replace(/[.*+?^${}()|[\]\\|]/g, (ch) => {
       if (ch === '|') return '\\x7c';
       return '\\' + ch;
     });
@@ -393,7 +389,7 @@
   // 反向推导正则
   // ============================================================
   function detectDatePattern(middles) {
-    const nonEmpty = middles.filter(function (m) { return m !== ''; });
+    const nonEmpty = middles.filter((m) => m !== '');
     if (!nonEmpty.length) return null;
 
     const patterns = [
@@ -403,13 +399,13 @@
     ];
 
     for (let i = 0; i < patterns.length; i++) {
-      if (nonEmpty.every(function (m) { return patterns[i].re.test(m); })) {
+      if (nonEmpty.every((m) => patterns[i].re.test(m))) {
         return patterns[i].out;
       }
     }
 
     // 宽松日期：4 位年 + 可选分隔 + 2 位月 + 可选分隔 + 2 位日
-    if (nonEmpty.every(function (m) { return /^\d{4}[-_]?\d{2}[-_]?\d{2}$/.test(m); })) {
+    if (nonEmpty.every((m) => /^\d{4}[-_]?\d{2}[-_]?\d{2}$/.test(m))) {
       return '\\d{4}[-_]?\\d{2}[-_]?\\d{2}';
     }
 
@@ -418,16 +414,16 @@
 
   function deriveSegmentPattern(vals) {
     // 避免任何情况下生成 "|"
-    if (vals.some(function (v) { return v.indexOf('|') !== -1; })) {
+    if (vals.some((v) => v.indexOf('|') !== -1)) {
       return '[^/]+';
     }
 
-    const minLen = Math.min.apply(null, vals.map(function (v) { return v.length; }));
+    const minLen = Math.min.apply(null, vals.map((v) => v.length));
 
     let prefixLen = 0;
     while (
         prefixLen < minLen &&
-        vals.every(function (v) { return v[prefixLen] === vals[0][prefixLen]; })
+        vals.every((v) => v[prefixLen] === vals[0][prefixLen])
         ) {
       prefixLen++;
     }
@@ -435,25 +431,21 @@
     let suffixLen = 0;
     while (
         suffixLen < minLen - prefixLen &&
-        vals.every(function (v) {
-          return v[v.length - 1 - suffixLen] === vals[0][vals[0].length - 1 - suffixLen];
-        })
+        vals.every((v) => v[v.length - 1 - suffixLen] === vals[0][vals[0].length - 1 - suffixLen])
         ) {
       suffixLen++;
     }
 
     const prefix = vals[0].slice(0, prefixLen);
     const suffix = suffixLen > 0 ? vals[0].slice(vals[0].length - suffixLen) : '';
-    const middles = vals.map(function (v) {
-      return v.slice(prefixLen, v.length - suffixLen);
-    });
+    const middles = vals.map((v) => v.slice(prefixLen, v.length - suffixLen));
 
     let midPattern = '';
-    const allEmpty = middles.every(function (m) { return m === ''; });
+    const allEmpty = middles.every((m) => m === '');
 
     if (!allEmpty) {
-      const hasEmpty = middles.some(function (m) { return m === ''; });
-      const allDigits = middles.every(function (m) { return m === '' || /^\d+$/.test(m); });
+      const hasEmpty = middles.some((m) => m === '');
+      const allDigits = middles.every((m) => m === '' || /^\d+$/.test(m));
 
       if (allDigits) {
         // 数字部分优先使用 \d+
@@ -477,21 +469,21 @@
   }
 
   function deriveRegex(urls) {
-    const arrays = urls.map(function (u) { return u.split('/'); });
-    const minLen = Math.min.apply(null, arrays.map(function (a) { return a.length; }));
+    const arrays = urls.map((u) => u.split('/'));
+    const minLen = Math.min.apply(null, arrays.map((a) => a.length));
 
     // 1. 找所有 URL 相同的公共前缀段
     let prefixLen = 0;
     while (prefixLen < minLen) {
       const seg = arrays[0][prefixLen];
-      if (arrays.every(function (a) { return a[prefixLen] === seg; })) {
+      if (arrays.every((a) => a[prefixLen] === seg)) {
         prefixLen++;
       } else {
         break;
       }
     }
 
-    const allSameLength = arrays.every(function (a) { return a.length === arrays[0].length; });
+    const allSameLength = arrays.every((a) => a.length === arrays[0].length);
 
     // 只有一张图片，或所有 URL 完全一致：精确匹配
     if (prefixLen === arrays[0].length && allSameLength) {
@@ -503,21 +495,19 @@
       out.push(escapeRegExp(arrays[0][i]));
     }
 
-    const maxLen = Math.max.apply(null, arrays.map(function (a) { return a.length; }));
+    const maxLen = Math.max.apply(null, arrays.map((a) => a.length));
     let endedByMissing = false;
 
     for (let i = prefixLen; i < maxLen; i++) {
-      const vals = arrays.map(function (a) {
-        return i < a.length ? a[i] : null;
-      });
+      const vals = arrays.map((a) => i < a.length ? a[i] : null);
 
       // URL 段数不同：剩余部分用可选通配容错
-      if (vals.some(function (v) { return v === null; })) {
+      if (vals.some((v) => v === null)) {
         endedByMissing = true;
         break;
       }
 
-      const allSame = vals.every(function (v) { return v === vals[0]; });
+      const allSame = vals.every((v) => v === vals[0]);
       if (allSame) {
         out.push(escapeRegExp(vals[0]));
       } else {
@@ -541,7 +531,7 @@
   // ============================================================
   // CRC32 / DOS 时间 / ZIP32
   // ============================================================
-  const CRC_TABLE = (function () {
+  const CRC_TABLE = (() => {
     const table = new Uint32Array(256);
     for (let n = 0; n < 256; n++) {
       let c = n;
@@ -779,7 +769,7 @@
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const controller = new AbortController();
       let timedOut = false;
-      const timer = setTimeout(function () {
+      const timer = setTimeout(() => {
         timedOut = true;
         controller.abort();
       }, FETCH_TIMEOUT);
@@ -867,7 +857,7 @@
     const workers = [];
 
     for (let w = 0; w < count; w++) {
-      workers.push((async function () {
+      workers.push((async () => {
         while (true) {
           const i = next++;
           if (i >= items.length) break;
@@ -927,7 +917,7 @@
     const results = new Array(total);
 
     try {
-      await runPool(items, concurrency, async function (res, index) {
+      await runPool(items, concurrency, async (res, index) => {
         const result = await downloadWithRetry(res, taskErrors);
         results[index] = result;
 
@@ -988,9 +978,7 @@
         data: new TextEncoder().encode(logText)
       });
 
-      const zipBlob = await buildZip(entries, function (percent) {
-        ui.packEl.textContent = '打包进度：打包中 ' + percent + '%';
-      });
+      const zipBlob = await buildZip(entries, (percent) => ui.packEl.textContent = '打包进度：打包中 ' + percent + '%');
 
       ui.packEl.textContent = '打包进度：100%';
 
@@ -1028,7 +1016,7 @@
 
   async function downloadSelected() {
     if (state.downloading) return;
-    const selected = state.resources.filter(function (r) { return r.selected; });
+    const selected = state.resources.filter((r) => r.selected);
     if (!selected.length) {
       setStatus('请先选择要下载的图片', true);
       return;
@@ -1038,9 +1026,7 @@
 
   async function retryFailed() {
     if (state.downloading) return;
-    const failed = state.resources.filter(function (r) {
-      return r.downloadStatus === 'failed';
-    });
+    const failed = state.resources.filter((r) => r.downloadStatus === 'failed');
     if (!failed.length) {
       setStatus('没有失败项目', true);
       return;
@@ -1128,14 +1114,14 @@
   }
 
   function reverseDerive() {
-    const selected = state.resources.filter(function (r) { return r.selected; });
+    const selected = state.resources.filter((r) => r.selected);
     if (!selected.length) {
       setStatus('请先选择图片，再进行反向推导', true);
       return;
     }
 
     try {
-      const urls = selected.map(function (r) { return r.normalizedUrl; });
+      const urls = selected.map((r) => r.normalizedUrl);
       const regex = deriveRegex(urls);
       ui.regexInput.value = regex;
       setStatus('已生成正则并回填输入框，请点击正向匹配');
@@ -1202,13 +1188,13 @@
     if (res.thumbnailFailed) {
       thumbnail.hidden = true;
     } else {
-      thumbnail.addEventListener('load', function () {
+      thumbnail.addEventListener('load', () => {
         if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
         res.width = thumbnail.naturalWidth;
         res.height = thumbnail.naturalHeight;
         dimensions.textContent = res.width + ' × ' + res.height + ' px';
       });
-      thumbnail.addEventListener('error', function () {
+      thumbnail.addEventListener('error', () => {
         res.thumbnailFailed = true;
         thumbnail.hidden = true;
         dimensions.textContent = '预览不可用';
