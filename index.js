@@ -25,8 +25,6 @@
   const FETCH_TIMEOUT = 30000;
   const MAX_RETRIES = 2;
   const MAX_DIAGNOSTICS = 300;
-  const ZIP32_MAX = 0xFFFFFFFF;
-  const ZIP_MAX_ENTRIES = 65535;
   const BALL_SIZE = 52;
 
   const LAZY_ATTRS = [
@@ -102,23 +100,6 @@
       for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
     }
     return out;
-  }
-
-  // ============================================================
-  // 错误类
-  // ============================================================
-  class ZipLimitError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = 'ZipLimitError';
-    }
-  }
-
-  class ZipError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = 'ZipError';
-    }
   }
 
   // ============================================================
@@ -531,91 +512,76 @@
   // ============================================================
   // CRC32 / DOS 时间 / ZIP32
   // ============================================================
-  const CRC_TABLE = (() => {
-    const table = new Uint32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) {
-        // noinspection JSBitwiseOperatorUsage
-        c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+  class ZipCompressor {
+    #zip32Max = 0xFFFFFFFF;
+    #maxEntries = 65535;
+    #crcTable = (() => {
+      const table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) {
+          // noinspection JSBitwiseOperatorUsage
+          c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        table[n] = c >>> 0;
       }
-      table[n] = c >>> 0;
-    }
-    return table;
-  })();
+      return table;
+    })();
 
-  function crc32(data) {
-    let crc = 0xFFFFFFFF;
-    for (let i = 0; i < data.length; i++) {
-      crc = CRC_TABLE[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
-    }
-    return (crc ^ 0xFFFFFFFF) >>> 0;
-  }
-
-  function getDosDateTime(date) {
-    const year = Math.max(1980, Math.min(2107, date.getFullYear()));
-    const month = date.getMonth() + 1;
-    const day = date.getDate();
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
-    const seconds = Math.floor(date.getSeconds() / 2);
-
-    const time = (hours << 11) | (minutes << 5) | seconds;
-    const dateVal = ((year - 1980) << 9) | (month << 5) | day;
-    return { time: time, date: dateVal };
-  }
-
-  /**
-   * 生成 ZIP32（Store，不压缩）。
-   * entries: [{ name: string, data: Uint8Array }]
-   * 返回 Blob。
-   */
-  async function buildZip(entries, onProgress) {
-    const encoder = new TextEncoder();
-    const dos = getDosDateTime(new Date());
-    const totalEntries = entries.length;
-
-    if (totalEntries > ZIP_MAX_ENTRIES) {
-      throw new ZipLimitError('ZIP 条目数量超过 ZIP32 限制（65535）');
+    #createError(name, message) {
+      const error = new Error(message);
+      error.name = name;
+      return error;
     }
 
-    const chunks = [];
-    const central = [];
-    let offset = 0;
+    #crc32(data) {
+      let crc = 0xFFFFFFFF;
+      for (let i = 0; i < data.length; i++) {
+        crc = this.#crcTable[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
 
-    // ---------- Local File Headers + 文件数据 ----------
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
+    #getDosDateTime(date) {
+      const year = Math.max(1980, Math.min(2107, date.getFullYear()));
+      const month = date.getMonth() + 1;
+      const day = date.getDate();
+      const hours = date.getHours();
+      const minutes = date.getMinutes();
+      const seconds = Math.floor(date.getSeconds() / 2);
+
+      const time = (hours << 11) | (minutes << 5) | seconds;
+      const dateVal = ((year - 1980) << 9) | (month << 5) | day;
+      return { time: time, date: dateVal };
+    }
+
+    #createLocalFile(entry, offset, dos, encoder) {
       const nameBytes = encoder.encode(entry.name);
-
       if (nameBytes.length > 0xFFFF) {
-        throw new ZipLimitError('ZIP 内文件名过长');
+        throw this.#createError('ZipLimitError', 'ZIP 内文件名过长');
       }
 
       const data = entry.data instanceof Uint8Array
           ? entry.data
           : new Uint8Array(entry.data);
-
-      if (data.length >= ZIP32_MAX) {
-        throw new ZipLimitError('单个文件超过 ZIP32 大小限制');
+      if (data.length >= this.#zip32Max) {
+        throw this.#createError('ZipLimitError', '单个文件超过 ZIP32 大小限制');
       }
 
       let crc;
       try {
-        crc = crc32(data);
+        crc = this.#crc32(data);
       } catch (e) {
-        throw new ZipError('CRC32 计算异常');
+        throw this.#createError('ZipError', 'CRC32 计算异常');
       }
 
-      const localHeaderSize = 30 + nameBytes.length;
-
-      if (offset + localHeaderSize + data.length >= ZIP32_MAX) {
-        throw new ZipLimitError('ZIP 总大小超过 ZIP32 限制');
+      const headerSize = 30 + nameBytes.length;
+      if (offset + headerSize + data.length >= this.#zip32Max) {
+        throw this.#createError('ZipLimitError', 'ZIP 总大小超过 ZIP32 限制');
       }
 
-      const header = new Uint8Array(localHeaderSize);
+      const header = new Uint8Array(headerSize);
       const dv = new DataView(header.buffer);
-
       dv.setUint32(0, 0x04034b50, true); // Local File Header 签名
       dv.setUint16(4, 20, true);         // version needed
       dv.setUint16(6, 0x0800, true);     // UTF-8 文件名
@@ -629,98 +595,137 @@
       dv.setUint16(28, 0, true);         // extra length
       header.set(nameBytes, 30);
 
-      chunks.push(header);
-      chunks.push(data);
-
-      central.push({
-        nameBytes: nameBytes,
-        crc: crc,
-        size: data.length,
-        offset: offset,
-        time: dos.time,
-        date: dos.date
-      });
-
-      offset += localHeaderSize + data.length;
-
-      if (onProgress) {
-        onProgress(Math.floor(((i + 1) / totalEntries) * 100));
-      }
-
-      if (i % 5 === 0) {
-        await yieldToUI();
-      }
+      return {
+        header: header,
+        data: data,
+        nextOffset: offset + headerSize + data.length,
+        centralEntry: {
+          nameBytes: nameBytes,
+          crc: crc,
+          size: data.length,
+          offset: offset,
+          time: dos.time,
+          date: dos.date
+        }
+      };
     }
 
-    // ---------- Central Directory ----------
-    const cdStart = offset;
+    async #buildLocalFiles(entries, encoder, dos, onProgress) {
+      const chunks = [];
+      const central = [];
+      let offset = 0;
 
-    for (let i = 0; i < central.length; i++) {
-      const c = central[i];
-      const centralHeaderSize = 46 + c.nameBytes.length;
+      for (let i = 0; i < entries.length; i++) {
+        const file = this.#createLocalFile(entries[i], offset, dos, encoder);
+        chunks.push(file.header, file.data);
+        central.push(file.centralEntry);
+        offset = file.nextOffset;
 
-      if (offset + centralHeaderSize >= ZIP32_MAX) {
-        throw new ZipLimitError('ZIP Central Directory 超过 ZIP32 限制');
+        if (onProgress) {
+          onProgress(Math.floor(((i + 1) / entries.length) * 100));
+        }
+        if (i % 5 === 0) {
+          await yieldToUI();
+        }
       }
 
-      const header = new Uint8Array(centralHeaderSize);
-      const dv = new DataView(header.buffer);
+      return { chunks: chunks, central: central, offset: offset };
+    }
 
+    #createCentralDirectoryHeader(entry) {
+      const header = new Uint8Array(46 + entry.nameBytes.length);
+      const dv = new DataView(header.buffer);
       dv.setUint32(0, 0x02014b50, true); // Central Directory 签名
       dv.setUint16(4, 20, true);         // version made by
       dv.setUint16(6, 20, true);         // version needed
       dv.setUint16(8, 0x0800, true);     // UTF-8
       dv.setUint16(10, 0, true);         // Store
-      dv.setUint16(12, c.time, true);
-      dv.setUint16(14, c.date, true);
-      dv.setUint32(16, c.crc, true);
-      dv.setUint32(20, c.size, true);
-      dv.setUint32(24, c.size, true);
-      dv.setUint16(28, c.nameBytes.length, true);
+      dv.setUint16(12, entry.time, true);
+      dv.setUint16(14, entry.date, true);
+      dv.setUint32(16, entry.crc, true);
+      dv.setUint32(20, entry.size, true);
+      dv.setUint32(24, entry.size, true);
+      dv.setUint16(28, entry.nameBytes.length, true);
       dv.setUint16(30, 0, true);         // extra
       dv.setUint16(32, 0, true);         // comment
       dv.setUint16(34, 0, true);         // disk number start
       dv.setUint16(36, 0, true);         // internal attrs
       dv.setUint32(38, 0, true);         // external attrs
-      dv.setUint32(42, c.offset, true);  // local header offset
-      header.set(c.nameBytes, 46);
-
-      chunks.push(header);
-      offset += centralHeaderSize;
+      dv.setUint32(42, entry.offset, true); // local header offset
+      header.set(entry.nameBytes, 46);
+      return header;
     }
 
-    const cdSize = offset - cdStart;
+    #buildCentralDirectory(central, chunks, offset) {
+      const cdStart = offset;
+      for (let i = 0; i < central.length; i++) {
+        const entry = central[i];
+        const headerSize = 46 + entry.nameBytes.length;
+        if (offset + headerSize >= this.#zip32Max) {
+          throw this.#createError('ZipLimitError', 'ZIP Central Directory 超过 ZIP32 限制');
+        }
+        chunks.push(this.#createCentralDirectoryHeader(entry));
+        offset += headerSize;
+      }
 
-    if (central.length > ZIP_MAX_ENTRIES) {
-      throw new ZipLimitError('ZIP 条目数量超过 ZIP32 限制');
+      const cdSize = offset - cdStart;
+      if (central.length > this.#maxEntries) {
+        throw this.#createError('ZipLimitError', 'ZIP 条目数量超过 ZIP32 限制');
+      }
+      if (cdStart >= this.#zip32Max || cdSize >= this.#zip32Max) {
+        throw this.#createError('ZipLimitError', 'ZIP Central Directory 超过 ZIP32 限制');
+      }
+
+      return { cdStart: cdStart, cdSize: cdSize, offset: offset };
     }
-    if (cdStart >= ZIP32_MAX || cdSize >= ZIP32_MAX) {
-      throw new ZipLimitError('ZIP Central Directory 超过 ZIP32 限制');
+
+    #createEndOfCentralDirectory(entryCount, offset, cdStart, cdSize) {
+      const eocdSize = 22;
+      if (offset + eocdSize >= this.#zip32Max) {
+        throw this.#createError('ZipLimitError', 'ZIP 总大小超过 ZIP32 限制');
+      }
+
+      const eocd = new Uint8Array(eocdSize);
+      const dv = new DataView(eocd.buffer);
+      dv.setUint32(0, 0x06054b50, true);       // EOCD 签名
+      dv.setUint16(4, 0, true);                // disk number
+      dv.setUint16(6, 0, true);                // CD disk
+      dv.setUint16(8, entryCount, true);       // entries on disk
+      dv.setUint16(10, entryCount, true);      // total entries
+      dv.setUint32(12, cdSize, true);
+      dv.setUint32(16, cdStart, true);
+      dv.setUint16(20, 0, true);               // comment length
+      return eocd;
     }
 
-    // ---------- End of Central Directory ----------
-    const eocdSize = 22;
-    if (offset + eocdSize >= ZIP32_MAX) {
-      throw new ZipLimitError('ZIP 总大小超过 ZIP32 限制');
+    /**
+     * 生成 ZIP32（Store，不压缩）。
+     * entries: [{ name: string, data: Uint8Array }]
+     * 返回 Blob。
+     */
+    async build(entries, onProgress) {
+      const encoder = new TextEncoder();
+      const dos = this.#getDosDateTime(new Date());
+      if (entries.length > this.#maxEntries) {
+        throw this.#createError('ZipLimitError', 'ZIP 条目数量超过 ZIP32 限制（65535）');
+      }
+
+      const localFiles = await this.#buildLocalFiles(entries, encoder, dos, onProgress);
+      const directory = this.#buildCentralDirectory(localFiles.central, localFiles.chunks, localFiles.offset);
+      localFiles.chunks.push(this.#createEndOfCentralDirectory(
+          localFiles.central.length,
+          directory.offset,
+          directory.cdStart,
+          directory.cdSize
+      ));
+
+      if (onProgress) onProgress(100);
+
+      return new Blob(localFiles.chunks, { type: 'application/zip' });
     }
-
-    const eocd = new Uint8Array(eocdSize);
-    const dv = new DataView(eocd.buffer);
-
-    dv.setUint32(0, 0x06054b50, true);       // EOCD 签名
-    dv.setUint16(4, 0, true);                // disk number
-    dv.setUint16(6, 0, true);                // CD disk
-    dv.setUint16(8, central.length, true);   // entries on disk
-    dv.setUint16(10, central.length, true);  // total entries
-    dv.setUint32(12, cdSize, true);
-    dv.setUint32(16, cdStart, true);
-    dv.setUint16(20, 0, true);               // comment length
-    chunks.push(eocd);
-
-    if (onProgress) onProgress(100);
-
-    return new Blob(chunks, { type: 'application/zip' });
   }
+
+  const zipCompressor = new ZipCompressor();
 
   // ============================================================
   // 错误日志
@@ -979,7 +984,7 @@
         data: new TextEncoder().encode(logText)
       });
 
-      const zipBlob = await buildZip(entries, (percent) => ui.packEl.textContent = '打包进度：打包中 ' + percent + '%');
+      const zipBlob = await zipCompressor.build(entries, (percent) => ui.packEl.textContent = '打包进度：打包中 ' + percent + '%');
 
       ui.packEl.textContent = '打包进度：100%';
 
