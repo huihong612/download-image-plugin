@@ -108,15 +108,12 @@
   const state = {
     resources: [],
     originals: [],
-    page: 0,
-    selectedCount: 0,
-    downloading: false,
     diagnostics: [],
     lastZipUrl: null
   };
 
-  const ui = {};
   let floatingBall = null;
+  let mainPanel = null;
 
   // ============================================================
   // 诊断错误记录（写入 ZIP 内 error_log.txt）
@@ -262,8 +259,6 @@
     const map = new Map();
     state.resources = [];
     state.originals = [];
-    state.page = 0;
-    state.selectedCount = 0;
 
     // document.images 提供页面中的 <img> 集合；全 DOM 遍历仍用于背景图和懒加载属性。
     const imageElements = new Set(Array.prototype.slice.call(document.images));
@@ -353,7 +348,6 @@
       }
     }
 
-    state.selectedCount = 0;
   }
 
   // ============================================================
@@ -876,415 +870,45 @@
     await Promise.all(workers);
   }
 
-  function getConcurrency() {
-    let v = 3;
-    try {
-      v = parseInt(ui.concurrencySelect.value, 10);
-    } catch (e) {}
-    if (isNaN(v)) v = 3;
-    if (v < 1) v = 1;
-    if (v > 5) v = 5;
-    return v;
-  }
+  class ImageDownloader {
+    async download(resources, concurrency, onProgress) {
+      const taskErrors = state.diagnostics.slice();
+      const results = new Array(resources.length);
+      let successCount = 0;
+      let failCount = 0;
+      let done = 0;
 
-  // ============================================================
-  // 下载任务主流程
-  // ============================================================
-  async function runDownloadTask(items) {
-    if (state.downloading) return;
-    if (!items.length) {
-      setStatus('没有可下载的图片', true);
-      return;
-    }
-
-    state.downloading = true;
-    setDownloadingUI(true);
-
-    const startTime = new Date();
-    const total = items.length;
-    let done = 0;
-    let successCount = 0;
-    let failCount = 0;
-
-    // 包含采集/正则等阶段诊断错误，以及本次下载错误
-    const taskErrors = state.diagnostics.slice();
-
-    for (let i = 0; i < items.length; i++) {
-      items[i].downloadStatus = 'pending';
-      items[i].lastError = null;
-    }
-
-    setStatus('开始下载 ' + total + ' 张图片...');
-    ui.progressEl.textContent = '下载进度：已下载 0/' + total;
-    ui.packEl.textContent = '打包进度：等待';
-    renderList();
-    updateStats();
-
-    const concurrency = getConcurrency();
-    const results = new Array(total);
-
-    try {
-      await runPool(items, concurrency, async (res, index) => {
-        const result = await downloadWithRetry(res, taskErrors);
+      await runPool(resources, concurrency, async (resource, index) => {
+        const result = await downloadWithRetry(resource, taskErrors);
         results[index] = result;
-
-        if (result.ok) {
-          res.downloadStatus = 'success';
-          res.lastError = null;
-          successCount++;
-        } else {
-          res.downloadStatus = 'failed';
-          res.lastError = result.errorType;
-          failCount++;
-        }
+        if (result.ok) successCount++;
+        else failCount++;
 
         done++;
-        ui.progressEl.textContent = '下载进度：已下载 ' + done + '/' + total;
-        ui.failEl.textContent = '失败：' + failCount;
-        updateItemStatusInList(res);
-      });
-
-      // 按 items 顺序收集成功图片
-      const successItems = [];
-      for (let i = 0; i < items.length; i++) {
-        const r = items[i];
-        if (r.downloadStatus === 'success' && results[i] && results[i].buffer) {
-          successItems.push({
-            resource: r,
-            data: new Uint8Array(results[i].buffer)
+        if (onProgress) {
+          onProgress({
+            resource: resource,
+            result: result,
+            done: done,
+            total: resources.length,
+            successCount: successCount,
+            failCount: failCount
           });
         }
-      }
+      });
 
-      const endTime = new Date();
-
-      const logText = buildErrorLog({
-        startTime: startTime,
-        endTime: endTime,
-        origin: getOrigin(),
-        poolTotal: state.resources.length,
-        selectedCount: total,
+      return {
+        results: results,
+        errors: taskErrors,
         successCount: successCount,
-        failCount: failCount,
-        zipImageCount: successItems.length,
-        errors: taskErrors
-      });
-
-      setStatus('正在生成 ZIP...');
-
-      const entries = [];
-      for (let i = 0; i < successItems.length; i++) {
-        const item = successItems[i];
-        const name = String(i + 1).padStart(3, '0') + '.' + item.resource.ext;
-        entries.push({ name: name, data: item.data });
-      }
-
-      // error_log.txt 位于 ZIP 根目录，参与 CRC32 和 ZIP 条目统计
-      entries.push({
-        name: 'error_log.txt',
-        data: new TextEncoder().encode(logText)
-      });
-
-      const zipBlob = await zipCompressor.build(entries, (percent) => ui.packEl.textContent = '打包进度：打包中 ' + percent + '%');
-
-      ui.packEl.textContent = '打包进度：100%';
-
-      const zipName = 'manga_' + randomString(8) + '.zip';
-      const url = URL.createObjectURL(zipBlob);
-      createDownloadLink(url, zipName);
-
-      setStatus(
-          '完成：成功 ' + successCount + ' 张，失败 ' + failCount +
-          ' 张。ZIP 已生成。'
-      );
-    } catch (err) {
-      if (err && err.name === 'ZipLimitError') {
-        addDiagnostic('ZIP 打包', 'ZIP32 容量限制异常', { result: '失败' });
-        setStatus(
-            'ZIP32 容量超限：' + (err.message || '') +
-            '。请减少图片数量后分批下载。',
-            true
-        );
-      } else {
-        addDiagnostic('ZIP 打包', 'ZIP 生成异常', { result: '失败' });
-        setStatus(
-            '打包失败：' + (err && err.message ? err.message : '未知错误'),
-            true
-        );
-      }
-      ui.packEl.textContent = '打包进度：失败';
-    } finally {
-      state.downloading = false;
-      setDownloadingUI(false);
-      renderList();
-      updateStats();
-    }
-  }
-
-  async function downloadSelected() {
-    if (state.downloading) return;
-    const selected = state.resources.filter((r) => r.selected);
-    if (!selected.length) {
-      setStatus('请先选择要下载的图片', true);
-      return;
-    }
-    await runDownloadTask(selected);
-  }
-
-  async function retryFailed() {
-    if (state.downloading) return;
-    const failed = state.resources.filter((r) => r.downloadStatus === 'failed');
-    if (!failed.length) {
-      setStatus('没有失败项目', true);
-      return;
-    }
-    await runDownloadTask(failed);
-  }
-
-  async function retrySingle(index) {
-    if (state.downloading) return;
-    const res = state.resources[index];
-    if (!res) return;
-    if (res.downloadStatus !== 'failed') {
-      setStatus('该图片当前不是失败状态', true);
-      return;
-    }
-    await runDownloadTask([res]);
-  }
-
-  function createDownloadLink(url, name) {
-    // 新 ZIP 成功生成后再释放旧 Blob URL
-    if (state.lastZipUrl) {
-      try {
-        URL.revokeObjectURL(state.lastZipUrl);
-      } catch (e) {}
-    }
-    state.lastZipUrl = url;
-
-    const area = ui.downloadArea;
-    area.innerHTML = '';
-
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    a.textContent = '下载 ZIP：' + name;
-    a.className = 'download-link';
-    area.appendChild(a);
-
-    // 尝试自动触发；若浏览器拦截，用户仍可点击/长按链接
-    try {
-      a.click();
-    } catch (e) {}
-  }
-
-  // ============================================================
-  // 正则功能
-  // ============================================================
-  function initRegex() {
-    const key = REGEX_KEY_PREFIX + getOrigin();
-    const saved = lsGet(key, null);
-    ui.regexInput.value = saved != null ? saved : '.*';
-  }
-
-  function positiveMatch() {
-    if (state.downloading) {
-      setStatus('下载任务进行中，请稍候', true);
-      return;
-    }
-
-    const pattern = ui.regexInput.value;
-    let re;
-
-    try {
-      // 完整匹配；不添加任何 flags，区分大小写
-      re = new RegExp('^(?:' + pattern + ')$');
-    } catch (err) {
-      addDiagnostic('正则筛选', '正则表达式异常', { result: '失败' });
-      setStatus(
-          '正则表达式无效：' + (err && err.message ? err.message : '语法错误'),
-          true
-      );
-      return;
-    }
-
-    let matched = 0;
-    for (let i = 0; i < state.resources.length; i++) {
-      const r = state.resources[i];
-      r.selected = re.test(r.normalizedUrl);
-      if (r.selected) matched++;
-    }
-
-    state.selectedCount = matched;
-    renderList();
-    updateStats();
-    setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
-  }
-
-  function reverseDerive() {
-    const selected = state.resources.filter((r) => r.selected);
-    if (!selected.length) {
-      setStatus('请先选择图片，再进行反向推导', true);
-      return;
-    }
-
-    try {
-      const urls = selected.map((r) => r.normalizedUrl);
-      ui.regexInput.value = regexDeriver.derive(urls);
-      setStatus('已生成正则并回填输入框，请点击正向匹配');
-    } catch (err) {
-      addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
-      setStatus(
-          '反向推导失败：' + (err && err.message ? err.message : '未知错误'),
-          true
-      );
-    }
-  }
-
-  function saveRegex() {
-    const key = REGEX_KEY_PREFIX + getOrigin();
-    const ok = lsSet(key, ui.regexInput.value);
-    if (ok) {
-      setStatus('正则表达式已保存');
-    } else {
-      addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
-      setStatus('保存失败：localStorage 不可用', true);
+        failCount: failCount
+      };
     }
   }
 
   // ============================================================
-  // 列表渲染
+  // 页面图片高亮
   // ============================================================
-  function renderDownloadStatus(stateEl, downloadStatus) {
-    stateEl.className = 'state';
-    stateEl.textContent = '';
-
-    if (downloadStatus === 'success') {
-      stateEl.textContent = '成功';
-      stateEl.classList.add('ok');
-    } else if (downloadStatus === 'failed') {
-      stateEl.textContent = '失败';
-      stateEl.classList.add('fail');
-    } else if (downloadStatus === 'pending') {
-      stateEl.textContent = '等待';
-    }
-  }
-
-  function createItemElement(res, index) {
-    const item = document.createElement('div');
-    item.className = 'item' + (res.selected ? ' selected' : '');
-    item.dataset.id = String(index);
-
-    const check = document.createElement('span');
-    check.className = 'check';
-    check.textContent = res.selected ? '✓' : '';
-
-    const idx = document.createElement('span');
-    idx.className = 'idx';
-    idx.textContent = String(index + 1).padStart(3, '0');
-
-    const thumbnail = document.createElement('img');
-    thumbnail.className = 'thumbnail';
-    thumbnail.alt = '';
-    thumbnail.loading = 'lazy';
-    thumbnail.decoding = 'async';
-    thumbnail.setAttribute('aria-hidden', 'true');
-
-    const details = document.createElement('div');
-    details.className = 'item-details';
-
-    const url = document.createElement('span');
-    url.className = 'url';
-    url.textContent = res.pathname || res.normalizedUrl;
-    url.title = res.normalizedUrl;
-
-    const dimensions = document.createElement('span');
-    dimensions.className = 'dimensions';
-    dimensions.textContent = res.width && res.height
-        ? res.width + ' × ' + res.height + ' px'
-        : (res.thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
-
-    details.appendChild(url);
-    details.appendChild(dimensions);
-
-    if (res.thumbnailFailed) {
-      thumbnail.hidden = true;
-    } else {
-      thumbnail.addEventListener('load', () => {
-        if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
-        res.width = thumbnail.naturalWidth;
-        res.height = thumbnail.naturalHeight;
-        dimensions.textContent = res.width + ' × ' + res.height + ' px';
-      });
-      thumbnail.addEventListener('error', () => {
-        res.thumbnailFailed = true;
-        thumbnail.hidden = true;
-        dimensions.textContent = '预览不可用';
-      });
-      thumbnail.src = res.originalUrl;
-    }
-
-    const tag = document.createElement('span');
-    tag.className = 'tag';
-    tag.textContent = res.sourceType;
-
-    const stateEl = document.createElement('span');
-    renderDownloadStatus(stateEl, res.downloadStatus);
-
-    item.appendChild(check);
-    item.appendChild(idx);
-    item.appendChild(thumbnail);
-    item.appendChild(details);
-    item.appendChild(tag);
-    item.appendChild(stateEl);
-
-    if (res.downloadStatus === 'failed') {
-      const retry = document.createElement('button');
-      retry.className = 'retry-btn';
-      retry.type = 'button';
-      retry.dataset.retryIndex = String(index);
-      retry.textContent = '重试';
-      item.appendChild(retry);
-    }
-
-    return item;
-  }
-
-  function renderList() {
-    const listEl = ui.list;
-    const total = state.resources.length;
-    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
-    if (state.page >= totalPages) state.page = totalPages - 1;
-    if (state.page < 0) state.page = 0;
-
-    listEl.innerHTML = '';
-
-    if (total === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.textContent = '尚未加载资源，请点击重新加载。';
-      listEl.appendChild(empty);
-    } else {
-      const start = state.page * PAGE_SIZE;
-      const end = Math.min(total, start + PAGE_SIZE);
-      const frag = document.createDocumentFragment();
-
-      for (let i = start; i < end; i++) {
-        frag.appendChild(createItemElement(state.resources[i], i));
-        renderDOMElementHighlight(i);
-      }
-
-      listEl.appendChild(frag);
-    }
-
-    ui.pageInfo.textContent = total === 0
-        ? '0 / 0'
-        : (state.page + 1) + ' / ' + totalPages;
-
-    ui.prevBtn.disabled = state.page <= 0;
-    ui.nextBtn.disabled = state.page >= totalPages - 1 || total === 0;
-  }
-
   function renderDOMElementHighlight(i) {
     // 更新DOM组件状态
     const el = document.querySelector(`[data-xh-id='${state.originals[i]}']`); // 尝试获取真实 DOM
@@ -1338,110 +962,6 @@
 
     // 第三步：处理完毕后，直接删除备份属性
     el.removeAttribute('data-xh-backup');
-  }
-
-  function updateItemStatusInList(res) {
-    const item = ui.list.querySelector('.item[data-id="' + res.index + '"]');
-    if (!item) return;
-
-    let stateEl = item.querySelector('.state');
-    if (!stateEl) {
-      stateEl = document.createElement('span');
-      stateEl.className = 'state';
-      item.appendChild(stateEl);
-    }
-
-    renderDownloadStatus(stateEl, res.downloadStatus);
-
-    let retry = item.querySelector('.retry-btn');
-    if (res.downloadStatus === 'failed') {
-      if (!retry) {
-        retry = document.createElement('button');
-        retry.className = 'retry-btn';
-        retry.type = 'button';
-        retry.dataset.retryIndex = String(res.index);
-        retry.textContent = '重试';
-        item.appendChild(retry);
-      }
-    } else if (retry) {
-      retry.remove();
-    }
-  }
-
-  // ============================================================
-  // 选择与统计
-  // ============================================================
-  function refreshSelectedCount() {
-    let n = 0;
-    for (let i = 0; i < state.resources.length; i++) {
-      if (state.resources[i].selected) n++;
-    }
-    state.selectedCount = n;
-    return n;
-  }
-
-  function updateStats() {
-    const selected = refreshSelectedCount();
-    ui.totalEl.textContent = '总数：' + state.resources.length;
-    ui.selectedEl.textContent = '已选：' + selected;
-
-    let failed = 0;
-    for (let i = 0; i < state.resources.length; i++) {
-      if (state.resources[i].downloadStatus === 'failed') failed++;
-    }
-
-    ui.failEl.textContent = '失败：' + failed;
-    ui.retryFailedBtn.disabled = state.downloading || failed === 0;
-    ui.retryFailedBtn.textContent = failed > 0
-        ? '重试失败(' + failed + ')'
-        : '重试失败';
-  }
-
-  // ============================================================
-  // 重新加载
-  // ============================================================
-  async function reloadResources() {
-    if (state.downloading) {
-      setStatus('下载任务进行中，请稍候', true);
-      return;
-    }
-
-    setStatus('正在扫描当前页面已存在的图片资源...');
-    ui.reloadBtn.disabled = true;
-
-    try {
-      await yieldToUI();
-      await scanPage();
-      state.page = 0;
-      renderList();
-      updateStats();
-      setStatus(
-          '已重新加载，资源池共 ' + state.resources.length +
-          ' 张图片。请点击正向匹配进行筛选。'
-      );
-    } catch (err) {
-      addDiagnostic('资源采集', '页面扫描异常', { result: '失败' });
-      setStatus(
-          '采集失败：' + (err && err.message ? err.message : '未知错误'),
-          true
-      );
-    } finally {
-      ui.reloadBtn.disabled = state.downloading;
-    }
-  }
-
-  // ============================================================
-  // UI 状态
-  // ============================================================
-  function setStatus(text, isError) {
-    ui.statusEl.textContent = text;
-    ui.statusEl.classList.toggle('error', !!isError);
-  }
-
-  function setDownloadingUI(downloading) {
-    ui.downloadBtn.disabled = downloading;
-    ui.reloadBtn.disabled = downloading;
-    if (downloading) ui.retryFailedBtn.disabled = true;
   }
 
   // ============================================================
@@ -1623,10 +1143,6 @@
     }
   }
 
-  function togglePanel() {
-    ui.panel.classList.toggle('hidden');
-  }
-
   function cleanup() {
     if (state.lastZipUrl) {
       try {
@@ -1636,70 +1152,8 @@
     }
   }
 
-  // ============================================================
-  // 事件
-  // ============================================================
-  function onListClick(e) {
-    const retryBtn = e.target.closest ? e.target.closest('.retry-btn') : null;
-    if (retryBtn) {
-      e.stopPropagation();
-      const idx = Number(retryBtn.dataset.retryIndex);
-      if (!isNaN(idx)) retrySingle(idx);
-      return;
-    }
-
-    const item = e.target.closest ? e.target.closest('.item') : null;
-    if (!item) return;
-
-    const idx = Number(item.dataset.id);
-    if (isNaN(idx)) return;
-
-    const res = state.resources[idx];
-    if (!res) return;
-
-    res.selected = !res.selected;
-    state.selectedCount += res.selected ? 1 : -1;
-    if (state.selectedCount < 0) state.selectedCount = 0;
-
-    item.classList.toggle('selected', res.selected);
-    const check = item.querySelector('.check');
-    if (check) check.textContent = res.selected ? '✓' : '';
-    ui.selectedEl.textContent = '已选：' + state.selectedCount;
-
-    renderDOMElementHighlight(idx);
-  }
-
-  function onPrevPage() {
-    if (state.page > 0) {
-      state.page--;
-      renderList();
-    }
-  }
-
-  function onNextPage() {
-    const totalPages = Math.max(1, Math.ceil(state.resources.length / PAGE_SIZE));
-    if (state.page < totalPages - 1) {
-      state.page++;
-      renderList();
-    }
-  }
-
   function bindEvents() {
-    floatingBall.on('click', togglePanel);
-
-    ui.matchBtn.addEventListener('click', positiveMatch);
-    ui.reverseBtn.addEventListener('click', reverseDerive);
-    ui.saveBtn.addEventListener('click', saveRegex);
-    ui.closeBtn.addEventListener('click', togglePanel);
-
-    ui.listWrap.addEventListener('click', onListClick);
-    ui.prevBtn.addEventListener('click', onPrevPage);
-    ui.nextBtn.addEventListener('click', onNextPage);
-
-    ui.reloadBtn.addEventListener('click', reloadResources);
-    ui.downloadBtn.addEventListener('click', downloadSelected);
-    ui.retryFailedBtn.addEventListener('click', retryFailed);
-
+    floatingBall.on('click', () => mainPanel.toggle());
     window.addEventListener('pagehide', cleanup);
   }
 
@@ -1754,6 +1208,590 @@
       </div>
     </div>
   `;
+
+  class MainPanel {
+    #element;
+    #downloader;
+    #refs;
+    #resources = [];
+    #page = 0;
+    #downloading = false;
+
+    constructor(downloader) {
+      this.#downloader = downloader;
+      this.#resources = state.resources;
+      this.#element = this.#createElement();
+      this.#refs = {
+        regexInput: this.#element.querySelector('#mz-regex'),
+        concurrencySelect: this.#element.querySelector('#mz-concurrency'),
+        list: this.#element.querySelector('#mz-list'),
+        pageInfo: this.#element.querySelector('#mz-page-info'),
+        prevButton: this.#element.querySelector('#mz-prev'),
+        nextButton: this.#element.querySelector('#mz-next'),
+        reloadButton: this.#element.querySelector('#mz-reload'),
+        downloadButton: this.#element.querySelector('#mz-download'),
+        retryFailedButton: this.#element.querySelector('#mz-retry-failed'),
+        total: this.#element.querySelector('#mz-total'),
+        selected: this.#element.querySelector('#mz-selected'),
+        progress: this.#element.querySelector('#mz-progress'),
+        failures: this.#element.querySelector('#mz-fail'),
+        pack: this.#element.querySelector('#mz-pack'),
+        status: this.#element.querySelector('#mz-status'),
+        downloadArea: this.#element.querySelector('#mz-download-area')
+      };
+      this.#element.addEventListener('click', this.#onClick.bind(this));
+      const savedRegex = lsGet(REGEX_KEY_PREFIX + getOrigin(), null);
+      this.#setRegex(savedRegex != null ? savedRegex : '.*');
+      this.#setStatus('尚未加载资源，请点击重新加载。');
+      this.#updateStats();
+      this.#renderList();
+    }
+
+    get element() {
+      return this.#element;
+    }
+
+    #getState() {
+      let concurrency = parseInt(this.#refs.concurrencySelect.value, 10);
+      if (isNaN(concurrency)) concurrency = 3;
+      concurrency = Math.min(5, Math.max(1, concurrency));
+      return {
+        regex: this.#refs.regexInput.value,
+        concurrency: concurrency
+      };
+    }
+
+    #setRegex(value) {
+      this.#refs.regexInput.value = String(value == null ? '' : value);
+    }
+
+    #setStatus(text, isError) {
+      this.#refs.status.textContent = text;
+      this.#refs.status.classList.toggle('error', !!isError);
+    }
+
+    #setDownloading(downloading) {
+      this.#downloading = downloading;
+      this.#refs.downloadButton.disabled = downloading;
+      this.#setReloadDisabled(downloading);
+      this.#updateStats();
+    }
+
+    #setReloadDisabled(disabled) {
+      this.#refs.reloadButton.disabled = disabled;
+    }
+
+    #setDownloadProgress(done, total) {
+      this.#refs.progress.textContent = '下载进度：已下载 ' + done + '/' + total;
+    }
+
+    #setFailureCount(count) {
+      this.#refs.failures.textContent = '失败：' + count;
+    }
+
+    #setPackProgress(text) {
+      this.#refs.pack.textContent = text;
+    }
+
+    #renderDownloadLink(url, name) {
+      this.#refs.downloadArea.innerHTML = '';
+
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.textContent = '下载 ZIP：' + name;
+      link.className = 'download-link';
+      this.#refs.downloadArea.appendChild(link);
+
+      try {
+        link.click();
+      } catch (e) {}
+    }
+
+    #updateStats() {
+      let selectedCount = 0;
+      let failedCount = 0;
+      for (let i = 0; i < this.#resources.length; i++) {
+        const resource = this.#resources[i];
+        if (resource.selected) selectedCount++;
+        if (resource.downloadStatus === 'failed') failedCount++;
+      }
+
+      this.#refs.total.textContent = '总数：' + this.#resources.length;
+      this.#refs.selected.textContent = '已选：' + selectedCount;
+      this.#refs.failures.textContent = '失败：' + failedCount;
+      this.#refs.retryFailedButton.disabled = this.#downloading || failedCount === 0;
+      this.#refs.retryFailedButton.textContent = failedCount > 0
+          ? '重试失败(' + failedCount + ')'
+          : '重试失败';
+    }
+
+    toggle() {
+      this.#element.classList.toggle('hidden');
+    }
+
+    #createElement() {
+      const container = document.createElement('div');
+      container.innerHTML = HTML_TEMPLATE.trim();
+      return container.firstElementChild;
+    }
+
+    #renderList() {
+      const total = this.#resources.length;
+      const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+      if (this.#page >= totalPages) this.#page = totalPages - 1;
+      if (this.#page < 0) this.#page = 0;
+
+      this.#refs.list.innerHTML = '';
+
+      if (total === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '尚未加载资源，请点击重新加载。';
+        this.#refs.list.appendChild(empty);
+      } else {
+        const start = this.#page * PAGE_SIZE;
+        const end = Math.min(total, start + PAGE_SIZE);
+        const fragment = document.createDocumentFragment();
+
+        for (let i = start; i < end; i++) {
+          fragment.appendChild(this.#createItemElement(this.#resources[i], i));
+          renderDOMElementHighlight(i);
+        }
+
+        this.#refs.list.appendChild(fragment);
+      }
+
+      this.#refs.pageInfo.textContent = total === 0
+          ? '0 / 0'
+          : (this.#page + 1) + ' / ' + totalPages;
+      this.#refs.prevButton.disabled = this.#page <= 0;
+      this.#refs.nextButton.disabled = this.#page >= totalPages - 1 || total === 0;
+    }
+
+    #createItemElement(resource, index) {
+      const item = document.createElement('div');
+      item.className = 'item' + (resource.selected ? ' selected' : '');
+      item.dataset.id = String(index);
+
+      const check = document.createElement('span');
+      check.className = 'check';
+      check.textContent = resource.selected ? '✓' : '';
+
+      const idx = document.createElement('span');
+      idx.className = 'idx';
+      idx.textContent = String(index + 1).padStart(3, '0');
+
+      const thumbnail = document.createElement('img');
+      thumbnail.className = 'thumbnail';
+      thumbnail.alt = '';
+      thumbnail.loading = 'lazy';
+      thumbnail.decoding = 'async';
+      thumbnail.setAttribute('aria-hidden', 'true');
+
+      const details = document.createElement('div');
+      details.className = 'item-details';
+
+      const url = document.createElement('span');
+      url.className = 'url';
+      url.textContent = resource.pathname || resource.normalizedUrl;
+      url.title = resource.normalizedUrl;
+
+      const dimensions = document.createElement('span');
+      dimensions.className = 'dimensions';
+      dimensions.textContent = resource.width && resource.height
+          ? resource.width + ' × ' + resource.height + ' px'
+          : (resource.thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
+
+      details.appendChild(url);
+      details.appendChild(dimensions);
+
+      if (resource.thumbnailFailed) {
+        thumbnail.hidden = true;
+      } else {
+        thumbnail.addEventListener('load', () => {
+          if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
+          resource.width = thumbnail.naturalWidth;
+          resource.height = thumbnail.naturalHeight;
+          dimensions.textContent = resource.width + ' × ' + resource.height + ' px';
+        });
+        thumbnail.addEventListener('error', () => {
+          resource.thumbnailFailed = true;
+          thumbnail.hidden = true;
+          dimensions.textContent = '预览不可用';
+        });
+        thumbnail.src = resource.originalUrl;
+      }
+
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = resource.sourceType;
+
+      const stateEl = document.createElement('span');
+      this.#renderDownloadStatus(stateEl, resource.downloadStatus);
+
+      item.appendChild(check);
+      item.appendChild(idx);
+      item.appendChild(thumbnail);
+      item.appendChild(details);
+      item.appendChild(tag);
+      item.appendChild(stateEl);
+
+      if (resource.downloadStatus === 'failed') {
+        const retry = document.createElement('button');
+        retry.className = 'retry-btn';
+        retry.type = 'button';
+        retry.dataset.retryIndex = String(index);
+        retry.textContent = '重试';
+        item.appendChild(retry);
+      }
+
+      return item;
+    }
+
+    #renderDownloadStatus(stateEl, downloadStatus) {
+      stateEl.className = 'state';
+      stateEl.textContent = '';
+
+      if (downloadStatus === 'success') {
+        stateEl.textContent = '成功';
+        stateEl.classList.add('ok');
+      } else if (downloadStatus === 'failed') {
+        stateEl.textContent = '失败';
+        stateEl.classList.add('fail');
+      } else if (downloadStatus === 'pending') {
+        stateEl.textContent = '等待';
+      }
+    }
+
+    #updateItemStatus(resource) {
+      const item = this.#refs.list.querySelector('.item[data-id="' + resource.index + '"]');
+      if (!item) return;
+
+      let stateEl = item.querySelector('.state');
+      if (!stateEl) {
+        stateEl = document.createElement('span');
+        stateEl.className = 'state';
+        item.appendChild(stateEl);
+      }
+      this.#renderDownloadStatus(stateEl, resource.downloadStatus);
+
+      let retry = item.querySelector('.retry-btn');
+      if (resource.downloadStatus === 'failed') {
+        if (!retry) {
+          retry = document.createElement('button');
+          retry.className = 'retry-btn';
+          retry.type = 'button';
+          retry.dataset.retryIndex = String(resource.index);
+          retry.textContent = '重试';
+          item.appendChild(retry);
+        }
+      } else if (retry) {
+        retry.remove();
+      }
+    }
+
+    #selectResource(index) {
+      const resource = this.#resources[index];
+      if (!resource) return;
+
+      resource.selected = !resource.selected;
+      const item = this.#refs.list.querySelector('.item[data-id="' + index + '"]');
+      if (item) {
+        item.classList.toggle('selected', resource.selected);
+        const check = item.querySelector('.check');
+        if (check) check.textContent = resource.selected ? '✓' : '';
+      }
+      renderDOMElementHighlight(index);
+      this.#updateStats();
+    }
+
+    #changePage(amount) {
+      const totalPages = Math.max(1, Math.ceil(this.#resources.length / PAGE_SIZE));
+      const nextPage = Math.min(totalPages - 1, Math.max(0, this.#page + amount));
+      if (nextPage === this.#page) return;
+      this.#page = nextPage;
+      this.#renderList();
+    }
+
+    #onClick(event) {
+      const target = event.target;
+      if (!target || !target.closest) return;
+
+      const retryButton = target.closest('.retry-btn');
+      if (retryButton && this.#element.contains(retryButton)) {
+        event.stopPropagation();
+        const index = Number(retryButton.dataset.retryIndex);
+        if (!isNaN(index)) this.#retrySingle(index);
+        return;
+      }
+
+      const item = target.closest('.item');
+      if (item && this.#element.contains(item)) {
+        const index = Number(item.dataset.id);
+        if (!isNaN(index)) this.#selectResource(index);
+        return;
+      }
+
+      const button = target.closest('button');
+      if (!button || !this.#element.contains(button)) return;
+      if (button.id === 'mz-close') {
+        this.toggle();
+        return;
+      }
+      if (button.id === 'mz-prev') {
+        this.#changePage(-1);
+        return;
+      }
+      if (button.id === 'mz-next') {
+        this.#changePage(1);
+        return;
+      }
+
+      if (button.id === 'mz-match') this.#match();
+      else if (button.id === 'mz-reverse') this.#reverseDerive();
+      else if (button.id === 'mz-save') this.#saveRegex();
+      else if (button.id === 'mz-reload') this.#reloadResources();
+      else if (button.id === 'mz-download') this.#downloadSelected();
+      else if (button.id === 'mz-retry-failed') this.#retryFailed();
+    }
+
+    #match() {
+      if (this.#downloading) {
+        this.#setStatus('下载任务进行中，请稍候', true);
+        return;
+      }
+
+      let re;
+      try {
+        re = new RegExp('^(?:' + this.#getState().regex + ')$');
+      } catch (err) {
+        addDiagnostic('正则筛选', '正则表达式异常', { result: '失败' });
+        this.#setStatus(
+            '正则表达式无效：' + (err && err.message ? err.message : '语法错误'),
+            true
+        );
+        return;
+      }
+
+      let matched = 0;
+      for (let i = 0; i < this.#resources.length; i++) {
+        const resource = this.#resources[i];
+        resource.selected = re.test(resource.normalizedUrl);
+        if (resource.selected) matched++;
+      }
+
+      this.#renderList();
+      this.#updateStats();
+      this.#setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
+    }
+
+    #reverseDerive() {
+      const selected = this.#resources.filter((resource) => resource.selected);
+      if (!selected.length) {
+        this.#setStatus('请先选择图片，再进行反向推导', true);
+        return;
+      }
+
+      try {
+        this.#setRegex(regexDeriver.derive(selected.map((resource) => resource.normalizedUrl)));
+        this.#setStatus('已生成正则并回填输入框，请点击正向匹配');
+      } catch (err) {
+        addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
+        this.#setStatus(
+            '反向推导失败：' + (err && err.message ? err.message : '未知错误'),
+            true
+        );
+      }
+    }
+
+    #saveRegex() {
+      const key = REGEX_KEY_PREFIX + getOrigin();
+      if (lsSet(key, this.#getState().regex)) {
+        this.#setStatus('正则表达式已保存');
+      } else {
+        addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
+        this.#setStatus('保存失败：localStorage 不可用', true);
+      }
+    }
+
+    async #reloadResources() {
+      if (this.#downloading) {
+        this.#setStatus('下载任务进行中，请稍候', true);
+        return;
+      }
+
+      this.#setStatus('正在扫描当前页面已存在的图片资源...');
+      this.#setReloadDisabled(true);
+      try {
+        await yieldToUI();
+        await scanPage();
+        this.#resources = state.resources;
+        this.#page = 0;
+        this.#renderList();
+        this.#updateStats();
+        this.#setStatus(
+            '已重新加载，资源池共 ' + this.#resources.length +
+            ' 张图片。请点击正向匹配进行筛选。'
+        );
+      } catch (err) {
+        addDiagnostic('资源采集', '页面扫描异常', { result: '失败' });
+        this.#setStatus(
+            '采集失败：' + (err && err.message ? err.message : '未知错误'),
+            true
+        );
+      } finally {
+        this.#setReloadDisabled(this.#downloading);
+      }
+    }
+
+    async #downloadSelected() {
+      if (this.#downloading) return;
+      const selected = this.#resources.filter((resource) => resource.selected);
+      if (!selected.length) {
+        this.#setStatus('请先选择要下载的图片', true);
+        return;
+      }
+      await this.#runDownloadTask(selected);
+    }
+
+    async #retryFailed() {
+      if (this.#downloading) return;
+      const failed = this.#resources.filter((resource) => resource.downloadStatus === 'failed');
+      if (!failed.length) {
+        this.#setStatus('没有失败项目', true);
+        return;
+      }
+      await this.#runDownloadTask(failed);
+    }
+
+    async #retrySingle(index) {
+      if (this.#downloading) return;
+      const resource = this.#resources[index];
+      if (!resource) return;
+      if (resource.downloadStatus !== 'failed') {
+        this.#setStatus('该图片当前不是失败状态', true);
+        return;
+      }
+      await this.#runDownloadTask([resource]);
+    }
+
+    async #runDownloadTask(resources) {
+      if (this.#downloading) return;
+      if (!resources.length) {
+        this.#setStatus('没有可下载的图片', true);
+        return;
+      }
+
+      this.#setDownloading(true);
+      const startTime = new Date();
+      const total = resources.length;
+      for (let i = 0; i < total; i++) {
+        resources[i].downloadStatus = 'pending';
+        resources[i].lastError = null;
+      }
+
+      this.#setStatus('开始下载 ' + total + ' 张图片...');
+      this.#setDownloadProgress(0, total);
+      this.#setPackProgress('打包进度：等待');
+      this.#renderList();
+      this.#updateStats();
+
+      try {
+        const downloadResult = await this.#downloader.download(
+            resources,
+            this.#getState().concurrency,
+            (progress) => {
+              const resource = progress.resource;
+              if (progress.result.ok) {
+                resource.downloadStatus = 'success';
+                resource.lastError = null;
+              } else {
+                resource.downloadStatus = 'failed';
+                resource.lastError = progress.result.errorType;
+              }
+              this.#setDownloadProgress(progress.done, progress.total);
+              this.#setFailureCount(progress.failCount);
+              this.#updateItemStatus(resource);
+              this.#updateStats();
+            }
+        );
+
+        const successItems = [];
+        for (let i = 0; i < resources.length; i++) {
+          if (resources[i].downloadStatus === 'success' && downloadResult.results[i].buffer) {
+            successItems.push({
+              resource: resources[i],
+              data: new Uint8Array(downloadResult.results[i].buffer)
+            });
+          }
+        }
+
+        const logText = buildErrorLog({
+          startTime: startTime,
+          endTime: new Date(),
+          origin: getOrigin(),
+          poolTotal: this.#resources.length,
+          selectedCount: total,
+          successCount: downloadResult.successCount,
+          failCount: downloadResult.failCount,
+          zipImageCount: successItems.length,
+          errors: downloadResult.errors
+        });
+
+        this.#setStatus('正在生成 ZIP...');
+        const entries = successItems.map((item, index) => ({
+          name: String(index + 1).padStart(3, '0') + '.' + item.resource.ext,
+          data: item.data
+        }));
+        entries.push({
+          name: 'error_log.txt',
+          data: new TextEncoder().encode(logText)
+        });
+
+        const zipBlob = await zipCompressor.build(
+            entries,
+            (percent) => this.#setPackProgress('打包进度：打包中 ' + percent + '%')
+        );
+        this.#setPackProgress('打包进度：100%');
+
+        const zipName = 'manga_' + randomString(8) + '.zip';
+        this.#setDownloadLink(URL.createObjectURL(zipBlob), zipName);
+        this.#setStatus(
+            '完成：成功 ' + downloadResult.successCount + ' 张，失败 ' +
+            downloadResult.failCount + ' 张。ZIP 已生成。'
+        );
+      } catch (err) {
+        if (err && err.name === 'ZipLimitError') {
+          addDiagnostic('ZIP 打包', 'ZIP32 容量限制异常', { result: '失败' });
+          this.#setStatus(
+              'ZIP32 容量超限：' + (err.message || '') +
+              '。请减少图片数量后分批下载。',
+              true
+          );
+        } else {
+          addDiagnostic('ZIP 打包', 'ZIP 生成异常', { result: '失败' });
+          this.#setStatus('打包失败：' + (err && err.message ? err.message : '未知错误'), true);
+        }
+        this.#setPackProgress('打包进度：失败');
+      } finally {
+        this.#setDownloading(false);
+        this.#renderList();
+        this.#updateStats();
+      }
+    }
+
+    #setDownloadLink(url, name) {
+      if (state.lastZipUrl) {
+        try {
+          URL.revokeObjectURL(state.lastZipUrl);
+        } catch (e) {}
+      }
+      state.lastZipUrl = url;
+      this.#renderDownloadLink(url, name);
+    }
+  }
 
   const CSS_TEXT = `
     :host { all: initial; }
@@ -1920,32 +1958,9 @@
 
     const wrap = document.createElement('div');
     wrap.className = 'wrap';
-    wrap.innerHTML = HTML_TEMPLATE;
     wrap.prepend(floatingBall.element);
+    wrap.appendChild(mainPanel.element);
     shadow.appendChild(wrap);
-
-    ui.panel = shadow.getElementById('mz-panel');
-    ui.regexInput = shadow.getElementById('mz-regex');
-    ui.matchBtn = shadow.getElementById('mz-match');
-    ui.reverseBtn = shadow.getElementById('mz-reverse');
-    ui.saveBtn = shadow.getElementById('mz-save');
-    ui.closeBtn = shadow.getElementById('mz-close');
-    ui.listWrap = shadow.getElementById('mz-list-wrap');
-    ui.list = shadow.getElementById('mz-list');
-    ui.prevBtn = shadow.getElementById('mz-prev');
-    ui.nextBtn = shadow.getElementById('mz-next');
-    ui.pageInfo = shadow.getElementById('mz-page-info');
-    ui.reloadBtn = shadow.getElementById('mz-reload');
-    ui.downloadBtn = shadow.getElementById('mz-download');
-    ui.concurrencySelect = shadow.getElementById('mz-concurrency');
-    ui.retryFailedBtn = shadow.getElementById('mz-retry-failed');
-    ui.totalEl = shadow.getElementById('mz-total');
-    ui.selectedEl = shadow.getElementById('mz-selected');
-    ui.progressEl = shadow.getElementById('mz-progress');
-    ui.failEl = shadow.getElementById('mz-fail');
-    ui.packEl = shadow.getElementById('mz-pack');
-    ui.statusEl = shadow.getElementById('mz-status');
-    ui.downloadArea = shadow.getElementById('mz-download-area');
   }
 
   // ============================================================
@@ -1953,13 +1968,9 @@
   // ============================================================
   function init() {
     floatingBall = new FloatingBall();
+    mainPanel = new MainPanel(new ImageDownloader());
     createUI();
     bindEvents();
-    initRegex();
-
-    renderList();
-    updateStats();
-    setStatus('尚未加载资源，请点击重新加载。');
 
     // 重要：初始化阶段不扫描 DOM，不建立资源池
   }
