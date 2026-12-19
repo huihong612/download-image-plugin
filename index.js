@@ -1163,22 +1163,6 @@
     <div class="panel hidden" id="mz-panel">
       <div class="middle">
       </div>
- 
-      <div class="bottom">
-        <div class="btn-grid">
-          <button id="mz-reload" class="btn" type="button">重新加载</button>
-          <button id="mz-download" class="btn" type="button">下载图片</button>                
-          <label class="concurrency-label">并发
-            <select id="mz-concurrency" style="padding: 6px">
-              <option value="1">1</option>
-              <option value="3" selected>3</option>
-              <option value="5">5</option>
-            </select>
-          </label>
-          <button id="mz-retry-failed" class="btn" type="button" disabled>重试失败</button>
-        </div>
-        <div id="mz-download-area" class="download-area"></div>
-      </div>
     </div>
   `;
 
@@ -1243,6 +1227,113 @@
         <div id="mz-status" class="status">尚未加载资源，请点击重新加载。</div>
       `.trim();
       return container;
+    }
+  }
+
+  class MainPanelFooter {
+    #element;
+    #refs;
+    #listeners = new Map();
+
+    constructor(statusElement) {
+      this.#element = this.#createElement();
+      this.#refs = {
+        concurrencySelect: this.#element.querySelector('#mz-concurrency'),
+        reloadButton: this.#element.querySelector('#mz-reload'),
+        downloadButton: this.#element.querySelector('#mz-download'),
+        retryFailedButton: this.#element.querySelector('#mz-retry-failed'),
+        downloadArea: this.#element.querySelector('#mz-download-area')
+      };
+      this.#refs.downloadArea.before(statusElement);
+      this.#element.addEventListener('click', this.#onClick.bind(this));
+    }
+
+    get element() {
+      return this.#element;
+    }
+
+    getConcurrency() {
+      let concurrency = parseInt(this.#refs.concurrencySelect.value, 10);
+      if (isNaN(concurrency)) concurrency = 3;
+      return Math.min(5, Math.max(1, concurrency));
+    }
+
+    setDownloading(downloading) {
+      this.#refs.downloadButton.disabled = downloading;
+      this.setReloadDisabled(downloading);
+    }
+
+    setReloadDisabled(disabled) {
+      this.#refs.reloadButton.disabled = disabled;
+    }
+
+    setFailedCount(count, downloading) {
+      this.#refs.retryFailedButton.disabled = downloading || count === 0;
+      this.#refs.retryFailedButton.textContent = count > 0
+          ? '重试失败(' + count + ')'
+          : '重试失败';
+    }
+
+    renderDownloadLink(url, name) {
+      this.#refs.downloadArea.innerHTML = '';
+
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.textContent = '下载 ZIP：' + name;
+      link.className = 'download-link';
+      this.#refs.downloadArea.appendChild(link);
+
+      try {
+        link.click();
+      } catch (e) {}
+    }
+
+    on(eventName, listener) {
+      if (typeof listener !== 'function') {
+        throw new TypeError('事件监听器必须是函数');
+      }
+      if (!this.#listeners.has(eventName)) this.#listeners.set(eventName, new Set());
+      this.#listeners.get(eventName).add(listener);
+      return this;
+    }
+
+    #createElement() {
+      const container = document.createElement('div');
+      container.innerHTML = `
+        <div class="bottom">
+          <div class="btn-grid">
+            <button id="mz-reload" class="btn" type="button">重新加载</button>
+            <button id="mz-download" class="btn" type="button">下载图片</button>
+            <label class="concurrency-label">并发
+              <select id="mz-concurrency" style="padding: 6px">
+                <option value="1">1</option>
+                <option value="3" selected>3</option>
+                <option value="5">5</option>
+              </select>
+            </label>
+            <button id="mz-retry-failed" class="btn" type="button" disabled>重试失败</button>
+          </div>
+          <div id="mz-download-area" class="download-area"></div>
+        </div>
+      `.trim();
+      return container.firstElementChild;
+    }
+
+    #emit(eventName) {
+      const listeners = this.#listeners.get(eventName);
+      if (!listeners) return;
+      const event = { type: eventName, target: this, detail: undefined };
+      Array.from(listeners).forEach((listener) => listener(event));
+    }
+
+    #onClick(event) {
+      const button = event.target.closest && event.target.closest('button');
+      if (!button || !this.#element.contains(button)) return;
+
+      if (button.id === 'mz-reload') this.#emit('reload');
+      else if (button.id === 'mz-download') this.#emit('download');
+      else if (button.id === 'mz-retry-failed') this.#emit('retryFailed');
     }
   }
 
@@ -1554,50 +1645,48 @@
   class MainPanel {
     #element;
     #header;
+    #footer;
     #statusBar;
     #resourceList;
     #downloader;
-    #refs;
     #downloading = false;
 
     constructor(downloader) {
       this.#downloader = downloader;
       this.#element = this.#createElement();
-      this.#header = new MainPanelHeader();
-      this.#element.prepend(this.#header.element);
-      this.#refs = {
-        middle: this.#element.querySelector('.middle'),
-        concurrencySelect: this.#element.querySelector('#mz-concurrency'),
-        reloadButton: this.#element.querySelector('#mz-reload'),
-        downloadButton: this.#element.querySelector('#mz-download'),
-        retryFailedButton: this.#element.querySelector('#mz-retry-failed'),
-        downloadArea: this.#element.querySelector('#mz-download-area')
-      };
-      this.#statusBar = new MainPanelStatus();
-      this.#refs.downloadArea.before(this.#statusBar.element);
-      this.#resourceList = new ResourceList();
-      this.#refs.middle.appendChild(this.#resourceList.element);
-      this.#resourceList.on('selection', () => this.#updateStats());
-      this.#element.addEventListener('click', this.#onClick.bind(this));
-      this.#header.on('positiveMatch', (event) => this.#match(event.detail.regex));
-      this.#header.on('reverseDerive', () => this.#reverseDerive());
-      this.#header.on('saveRegex', (event) => this.#saveRegex(event.detail.regex));
-      this.#header.on('close', () => this.toggle());
+      this.#createComponents();
+      this.#bindEvents();
       this.#resourceList.load(state.resources);
       this.#updateStats();
     }
 
-    get element() {
-      return this.#element;
+    #createComponents() {
+      this.#header = new MainPanelHeader();
+      this.#statusBar = new MainPanelStatus();
+      this.#footer = new MainPanelFooter(this.#statusBar.element);
+      this.#resourceList = new ResourceList();
+
+      this.#element.prepend(this.#header.element);
+      this.#element.querySelector('.middle').appendChild(this.#resourceList.element);
+      this.#element.appendChild(this.#footer.element);
     }
 
-    #getState() {
-      let concurrency = parseInt(this.#refs.concurrencySelect.value, 10);
-      if (isNaN(concurrency)) concurrency = 3;
-      concurrency = Math.min(5, Math.max(1, concurrency));
-      return {
-        concurrency: concurrency
-      };
+    #bindEvents() {
+      this.#resourceList.on('selection', () => this.#updateStats());
+      this.#element.addEventListener('click', this.#onClick.bind(this));
+
+      this.#header.on('positiveMatch', (event) => this.#match(event.detail.regex));
+      this.#header.on('reverseDerive', () => this.#reverseDerive());
+      this.#header.on('saveRegex', (event) => this.#saveRegex(event.detail.regex));
+      this.#header.on('close', () => this.toggle());
+
+      this.#footer.on('reload', () => this.#reloadResources());
+      this.#footer.on('download', () => this.#downloadSelected());
+      this.#footer.on('retryFailed', () => this.#retryFailed());
+    }
+
+    get element() {
+      return this.#element;
     }
 
     #setStatus(text, isError) {
@@ -1616,28 +1705,8 @@
 
     #setDownloading(downloading) {
       this.#downloading = downloading;
-      this.#refs.downloadButton.disabled = downloading;
-      this.#setReloadDisabled(downloading);
+      this.#footer.setDownloading(downloading);
       this.#updateStats();
-    }
-
-    #setReloadDisabled(disabled) {
-      this.#refs.reloadButton.disabled = disabled;
-    }
-
-    #renderDownloadLink(url, name) {
-      this.#refs.downloadArea.innerHTML = '';
-
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = name;
-      link.textContent = '下载 ZIP：' + name;
-      link.className = 'download-link';
-      this.#refs.downloadArea.appendChild(link);
-
-      try {
-        link.click();
-      } catch (e) {}
     }
 
     #updateStats() {
@@ -1645,10 +1714,7 @@
       const selected = this.#resourceList.getSelectedItems().length;
       const failed = this.#resourceList.getFailedItems().length;
       this.#statusBar.setResourceStats(total, selected, failed);
-      this.#refs.retryFailedButton.disabled = this.#downloading || failed === 0;
-      this.#refs.retryFailedButton.textContent = failed > 0
-          ? '重试失败(' + failed + ')'
-          : '重试失败';
+      this.#footer.setFailedCount(failed, this.#downloading);
     }
 
     toggle() {
@@ -1671,14 +1737,7 @@
       if (retryButton && this.#element.contains(retryButton)) {
         const index = Number(retryButton.dataset.retryIndex);
         if (!isNaN(index)) this.#retrySingle(index);
-        return;
       }
-
-      const button = target.closest('button');
-      if (!button || !this.#element.contains(button)) return;
-      if (button.id === 'mz-reload') this.#reloadResources();
-      else if (button.id === 'mz-download') this.#downloadSelected();
-      else if (button.id === 'mz-retry-failed') this.#retryFailed();
     }
 
     #match(regex) {
@@ -1729,7 +1788,7 @@
       }
 
       this.#setStatus('正在扫描当前页面已存在的图片资源...');
-      this.#setReloadDisabled(true);
+      this.#footer.setReloadDisabled(true);
       try {
         await yieldToUI();
         await scanPage();
@@ -1746,7 +1805,7 @@
             true
         );
       } finally {
-        this.#setReloadDisabled(this.#downloading);
+        this.#footer.setReloadDisabled(this.#downloading);
       }
     }
 
@@ -1805,7 +1864,7 @@
       try {
         const downloadResult = await this.#downloader.download(
             resources,
-            this.#getState().concurrency,
+            this.#footer.getConcurrency(),
             (progress) => {
               const resource = progress.resource;
               if (progress.result.ok) {
@@ -1892,7 +1951,7 @@
         } catch (e) {}
       }
       state.lastZipUrl = url;
-      this.#renderDownloadLink(url, name);
+      this.#footer.renderDownloadLink(url, name);
     }
   }
 
