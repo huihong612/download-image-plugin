@@ -1177,6 +1177,62 @@
           </label>
           <button id="mz-retry-failed" class="btn" type="button" disabled>重试失败</button>
         </div>
+        <div id="mz-download-area" class="download-area"></div>
+      </div>
+    </div>
+  `;
+
+  class MainPanelStatus {
+    #element;
+    #refs;
+
+    constructor() {
+      this.#element = this.#createElement();
+      this.#refs = {
+        total: this.#element.querySelector('#mz-total'),
+        selected: this.#element.querySelector('#mz-selected'),
+        progress: this.#element.querySelector('#mz-progress'),
+        failures: this.#element.querySelector('#mz-fail'),
+        pack: this.#element.querySelector('#mz-pack'),
+        message: this.#element.querySelector('#mz-status')
+      };
+    }
+
+    get element() {
+      return this.#element;
+    }
+
+    setStatus(text, isError) {
+      this.#refs.message.textContent = text;
+      this.#refs.message.classList.toggle('error', !!isError);
+    }
+
+    setResourceStats(total, selected, failures) {
+      this.#refs.total.textContent = '总数：' + total;
+      this.#refs.selected.textContent = '已选：' + selected;
+      this.#refs.failures.textContent = '失败：' + failures;
+    }
+
+    setDownloadProgress(done, total) {
+      this.#refs.progress.textContent = '下载进度：已下载 ' + done + '/' + total;
+    }
+
+    setPackProgress(status, percent) {
+      let text = '打包进度：等待';
+      if (status === 'packing') {
+        text = '打包进度：打包中 ' + percent + '%';
+      } else if (status === 'complete') {
+        text = '打包进度：100%';
+      } else if (status === 'failed') {
+        text = '打包进度：失败';
+      }
+      this.#refs.pack.textContent = text;
+    }
+
+    #createElement() {
+      const container = document.createElement('div');
+      container.className = 'panel-status';
+      container.innerHTML = `
         <div class="stats">
           <span id="mz-total">总数：0</span>
           <span id="mz-selected">已选：0</span>
@@ -1185,10 +1241,10 @@
           <span id="mz-pack">打包进度：等待</span>
         </div>
         <div id="mz-status" class="status">尚未加载资源，请点击重新加载。</div>
-        <div id="mz-download-area" class="download-area"></div>
-      </div>
-    </div>
-  `;
+      `.trim();
+      return container;
+    }
+  }
 
   class MainPanelHeader {
     #element;
@@ -1474,6 +1530,7 @@
   class MainPanel {
     #element;
     #header;
+    #statusBar;
     #resourceList;
     #downloader;
     #refs;
@@ -1490,14 +1547,10 @@
         reloadButton: this.#element.querySelector('#mz-reload'),
         downloadButton: this.#element.querySelector('#mz-download'),
         retryFailedButton: this.#element.querySelector('#mz-retry-failed'),
-        total: this.#element.querySelector('#mz-total'),
-        selected: this.#element.querySelector('#mz-selected'),
-        progress: this.#element.querySelector('#mz-progress'),
-        failures: this.#element.querySelector('#mz-fail'),
-        pack: this.#element.querySelector('#mz-pack'),
-        status: this.#element.querySelector('#mz-status'),
         downloadArea: this.#element.querySelector('#mz-download-area')
       };
+      this.#statusBar = new MainPanelStatus();
+      this.#refs.downloadArea.before(this.#statusBar.element);
       this.#resourceList = new ResourceList();
       this.#refs.middle.appendChild(this.#resourceList.element);
       this.#resourceList.on('selection', () => this.#updateStats());
@@ -1507,7 +1560,6 @@
       this.#header.on('saveRegex', (event) => this.#saveRegex(event.detail.regex));
       this.#header.on('close', () => this.toggle());
       this.#resourceList.load(state.resources);
-      this.#setStatus('尚未加载资源，请点击重新加载。');
       this.#updateStats();
     }
 
@@ -1525,8 +1577,7 @@
     }
 
     #setStatus(text, isError) {
-      this.#refs.status.textContent = text;
-      this.#refs.status.classList.toggle('error', !!isError);
+      this.#statusBar.setStatus(text, isError);
     }
 
     #saveRegex(regex) {
@@ -1548,18 +1599,6 @@
 
     #setReloadDisabled(disabled) {
       this.#refs.reloadButton.disabled = disabled;
-    }
-
-    #setDownloadProgress(done, total) {
-      this.#refs.progress.textContent = '下载进度：已下载 ' + done + '/' + total;
-    }
-
-    #setFailureCount(count) {
-      this.#refs.failures.textContent = '失败：' + count;
-    }
-
-    #setPackProgress(text) {
-      this.#refs.pack.textContent = text;
     }
 
     #renderDownloadLink(url, name) {
@@ -1586,9 +1625,7 @@
         if (resource.downloadStatus === 'failed') failedCount++;
       }
 
-      this.#refs.total.textContent = '总数：' + resources.length;
-      this.#refs.selected.textContent = '已选：' + selectedCount;
-      this.#refs.failures.textContent = '失败：' + failedCount;
+      this.#statusBar.setResourceStats(resources.length, selectedCount, failedCount);
       this.#refs.retryFailedButton.disabled = this.#downloading || failedCount === 0;
       this.#refs.retryFailedButton.textContent = failedCount > 0
           ? '重试失败(' + failedCount + ')'
@@ -1750,8 +1787,8 @@
       }
 
       this.#setStatus('开始下载 ' + total + ' 张图片...');
-      this.#setDownloadProgress(0, total);
-      this.#setPackProgress('打包进度：等待');
+      this.#statusBar.setDownloadProgress(0, total);
+      this.#statusBar.setPackProgress('waiting');
       this.#resourceList.load(this.#resourceList.getItems());
       this.#updateStats();
 
@@ -1768,8 +1805,7 @@
                 resource.downloadStatus = 'failed';
                 resource.lastError = progress.result.errorType;
               }
-              this.#setDownloadProgress(progress.done, progress.total);
-              this.#setFailureCount(progress.failCount);
+              this.#statusBar.setDownloadProgress(progress.done, progress.total);
               this.#resourceList.updateItemStatus(resource);
               this.#updateStats();
             }
@@ -1809,9 +1845,9 @@
 
         const zipBlob = await zipCompressor.build(
             entries,
-            (percent) => this.#setPackProgress('打包进度：打包中 ' + percent + '%')
+            (percent) => this.#statusBar.setPackProgress('packing', percent)
         );
-        this.#setPackProgress('打包进度：100%');
+        this.#statusBar.setPackProgress('complete');
 
         const zipName = 'manga_' + randomString(8) + '.zip';
         this.#setDownloadLink(URL.createObjectURL(zipBlob), zipName);
@@ -1831,7 +1867,7 @@
           addDiagnostic('ZIP 打包', 'ZIP 生成异常', { result: '失败' });
           this.#setStatus('打包失败：' + (err && err.message ? err.message : '未知错误'), true);
         }
-        this.#setPackProgress('打包进度：失败');
+        this.#statusBar.setPackProgress('failed');
       } finally {
         this.#setDownloading(false);
         this.#resourceList.load(this.#resourceList.getItems());
