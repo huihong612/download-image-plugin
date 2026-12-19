@@ -116,6 +116,7 @@
   };
 
   const ui = {};
+  let floatingBall = null;
 
   // ============================================================
   // 诊断错误记录（写入 ZIP 内 error_log.txt）
@@ -1446,137 +1447,184 @@
   // ============================================================
   // 悬浮球拖拽与位置记忆
   // ============================================================
-  let dragState = null;
+  class FloatingBall {
+    #element;
+    #dragState = null;
+    #listeners = new Map();
 
-  function setBallPosition(left, top) {
-    ui.ball.style.left = left + 'px';
-    ui.ball.style.top = top + 'px';
-  }
+    #createElement() {
+      const element = document.createElement('div');
+      element.className = 'ball';
+      element.id = 'mz-ball';
+      element.title = '漫画图片打包';
+      element.textContent = '图';
+      return element;
+    }
 
-  function loadBallPosition() {
-    const raw = lsGet(BALL_POS_KEY, null);
-    let left = null;
-    let top = null;
+    constructor() {
+      this.#element = this.#createElement();
 
-    if (raw) {
+      this.#element.addEventListener('pointerdown', this.#onPointerDown.bind(this));
+      window.addEventListener('pointermove', this.#onPointerMove.bind(this));
+      window.addEventListener('pointerup', this.#onPointerUp.bind(this));
+      window.addEventListener('pointercancel', this.#onPointerCancel.bind(this));
+      window.addEventListener('resize', this.#onResize.bind(this));
+      this.#loadPosition();
+    }
+
+    get element() {
+      return this.#element;
+    }
+
+    on(eventName, listener) {
+      if (typeof listener !== 'function') {
+        throw new TypeError('事件监听器必须是函数');
+      }
+      if (!this.#listeners.has(eventName)) this.#listeners.set(eventName, new Set());
+      this.#listeners.get(eventName).add(listener);
+      return this;
+    }
+
+    #emit(eventName, detail) {
+      const listeners = this.#listeners.get(eventName);
+      if (!listeners) return;
+      const event = { type: eventName, target: this, detail: detail };
+      Array.from(listeners).forEach((listener) => listener(event));
+    }
+
+    #setPosition(left, top) {
+      this.#element.style.left = left + 'px';
+      this.#element.style.top = top + 'px';
+    }
+
+    #loadPosition() {
+      const raw = lsGet(BALL_POS_KEY, null);
+      let left = null;
+      let top = null;
+
+      if (raw) {
+        try {
+          const pos = JSON.parse(raw);
+          if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+            left = pos.left;
+            top = pos.top;
+          }
+        } catch (e) {}
+      }
+
+      if (left == null || top == null) {
+        left = Math.max(0, window.innerWidth - BALL_SIZE - 12);
+        top = Math.max(0, Math.min(160, window.innerHeight - BALL_SIZE - 12));
+      }
+
+      left = clamp(left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+      top = clamp(top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+      this.#setPosition(left, top);
+    }
+
+    #savePosition() {
+      const rect = this.#element.getBoundingClientRect();
+      const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+      const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+      lsSet(BALL_POS_KEY, JSON.stringify({ left: left, top: top }));
+    }
+
+    #snapToEdge() {
+      const rect = this.#element.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let left = rect.left;
+      let top = rect.top;
+      const snap = 24;
+
+      if (left < snap) left = 0;
+      else if (left + BALL_SIZE > vw - snap) left = vw - BALL_SIZE;
+
+      if (top < snap) top = 0;
+      else if (top + BALL_SIZE > vh - snap) top = vh - BALL_SIZE;
+
+      left = clamp(left, 0, Math.max(0, vw - BALL_SIZE));
+      top = clamp(top, 0, Math.max(0, vh - BALL_SIZE));
+      this.#setPosition(left, top);
+    }
+
+    #onPointerDown(e) {
+      if (e.button != null && e.button !== 0) return;
+      const rect = this.#element.getBoundingClientRect();
+      this.#dragState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        left: rect.left,
+        top: rect.top,
+        moved: false
+      };
       try {
-        const pos = JSON.parse(raw);
-        if (typeof pos.left === 'number' && typeof pos.top === 'number') {
-          left = pos.left;
-          top = pos.top;
-        }
-      } catch (e) {}
+        this.#element.setPointerCapture(e.pointerId);
+      } catch (err) {}
+      e.preventDefault();
     }
 
-    if (left == null || top == null) {
-      left = Math.max(0, window.innerWidth - BALL_SIZE - 12);
-      top = Math.max(0, Math.min(160, window.innerHeight - BALL_SIZE - 12));
+    #onPointerMove(e) {
+      const dragState = this.#dragState;
+      if (!dragState || e.pointerId !== dragState.pointerId) return;
+      const dx = e.clientX - dragState.startX;
+      const dy = e.clientY - dragState.startY;
+
+      if (!dragState.moved && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+        dragState.moved = true;
+      }
+      if (!dragState.moved) return;
+
+      const left = clamp(
+          dragState.left + dx,
+          0,
+          Math.max(0, window.innerWidth - BALL_SIZE)
+      );
+      const top = clamp(
+          dragState.top + dy,
+          0,
+          Math.max(0, window.innerHeight - BALL_SIZE)
+      );
+      this.#setPosition(left, top);
     }
 
-    left = clamp(left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
-    top = clamp(top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
-    setBallPosition(left, top);
-  }
+    #onPointerUp(e) {
+      const dragState = this.#dragState;
+      if (!dragState || e.pointerId !== dragState.pointerId) return;
+      try {
+        this.#element.releasePointerCapture(e.pointerId);
+      } catch (err) {}
+      this.#dragState = null;
 
-  function saveBallPosition() {
-    const rect = ui.ball.getBoundingClientRect();
-    const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
-    const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
-    lsSet(BALL_POS_KEY, JSON.stringify({ left: left, top: top }));
-  }
-
-  function snapBallToEdge() {
-    const rect = ui.ball.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = rect.left;
-    let top = rect.top;
-    const snap = 24;
-
-    if (left < snap) left = 0;
-    else if (left + BALL_SIZE > vw - snap) left = vw - BALL_SIZE;
-
-    if (top < snap) top = 0;
-    else if (top + BALL_SIZE > vh - snap) top = vh - BALL_SIZE;
-
-    left = clamp(left, 0, Math.max(0, vw - BALL_SIZE));
-    top = clamp(top, 0, Math.max(0, vh - BALL_SIZE));
-    setBallPosition(left, top);
-  }
-
-  function onBallPointerDown(e) {
-    if (e.button != null && e.button !== 0) return;
-    const rect = ui.ball.getBoundingClientRect();
-    dragState = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      left: rect.left,
-      top: rect.top,
-      moved: false
-    };
-    try {
-      ui.ball.setPointerCapture(e.pointerId);
-    } catch (err) {}
-    e.preventDefault();
-  }
-
-  function onBallPointerMove(e) {
-    if (!dragState || e.pointerId !== dragState.pointerId) return;
-    const dx = e.clientX - dragState.startX;
-    const dy = e.clientY - dragState.startY;
-
-    if (!dragState.moved && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
-      dragState.moved = true;
+      if (dragState.moved) {
+        this.#snapToEdge();
+        this.#savePosition();
+        const rect = this.#element.getBoundingClientRect();
+        this.#emit('dragend', { left: rect.left, top: rect.top });
+      } else {
+        this.#emit('click');
+      }
     }
-    if (!dragState.moved) return;
 
-    const left = clamp(
-        dragState.left + dx,
-        0,
-        Math.max(0, window.innerWidth - BALL_SIZE)
-    );
-    const top = clamp(
-        dragState.top + dy,
-        0,
-        Math.max(0, window.innerHeight - BALL_SIZE)
-    );
-    setBallPosition(left, top);
-  }
-
-  function onBallPointerUp(e) {
-    if (!dragState || e.pointerId !== dragState.pointerId) return;
-    const moved = dragState.moved;
-    try {
-      ui.ball.releasePointerCapture(e.pointerId);
-    } catch (err) {}
-    dragState = null;
-
-    if (moved) {
-      snapBallToEdge();
-      saveBallPosition();
-    } else {
-      togglePanel();
+    #onPointerCancel(e) {
+      if (!this.#dragState || e.pointerId !== this.#dragState.pointerId) return;
+      try {
+        this.#element.releasePointerCapture(e.pointerId);
+      } catch (err) {}
+      this.#dragState = null;
     }
-  }
 
-  function onBallPointerCancel(e) {
-    if (!dragState || e.pointerId !== dragState.pointerId) return;
-    try {
-      ui.ball.releasePointerCapture(e.pointerId);
-    } catch (err) {}
-    dragState = null;
+    #onResize() {
+      const rect = this.#element.getBoundingClientRect();
+      const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+      const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+      this.#setPosition(left, top);
+    }
   }
 
   function togglePanel() {
     ui.panel.classList.toggle('hidden');
-  }
-
-  function onResize() {
-    const rect = ui.ball.getBoundingClientRect();
-    const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
-    const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
-    setBallPosition(left, top);
   }
 
   function cleanup() {
@@ -1637,10 +1685,7 @@
   }
 
   function bindEvents() {
-    ui.ball.addEventListener('pointerdown', onBallPointerDown);
-    window.addEventListener('pointermove', onBallPointerMove);
-    window.addEventListener('pointerup', onBallPointerUp);
-    window.addEventListener('pointercancel', onBallPointerCancel);
+    floatingBall.on('click', togglePanel);
 
     ui.matchBtn.addEventListener('click', positiveMatch);
     ui.reverseBtn.addEventListener('click', reverseDerive);
@@ -1655,7 +1700,6 @@
     ui.downloadBtn.addEventListener('click', downloadSelected);
     ui.retryFailedBtn.addEventListener('click', retryFailed);
 
-    window.addEventListener('resize', onResize);
     window.addEventListener('pagehide', cleanup);
   }
 
@@ -1663,7 +1707,6 @@
   // 界面模板与样式
   // ============================================================
   const HTML_TEMPLATE = `
-    <div class="ball" id="mz-ball" title="漫画图片打包">图</div>
     <div class="panel hidden" id="mz-panel">
       <div class="top">
         <input id="mz-regex" class="regex-input" type="text" spellcheck="false" placeholder="正则表达式，默认 .*" />
@@ -1878,9 +1921,9 @@
     const wrap = document.createElement('div');
     wrap.className = 'wrap';
     wrap.innerHTML = HTML_TEMPLATE;
+    wrap.prepend(floatingBall.element);
     shadow.appendChild(wrap);
 
-    ui.ball = shadow.getElementById('mz-ball');
     ui.panel = shadow.getElementById('mz-panel');
     ui.regexInput = shadow.getElementById('mz-regex');
     ui.matchBtn = shadow.getElementById('mz-match');
@@ -1909,10 +1952,10 @@
   // 初始化
   // ============================================================
   function init() {
+    floatingBall = new FloatingBall();
     createUI();
     bindEvents();
     initRegex();
-    loadBallPosition();
 
     renderList();
     updateStats();
