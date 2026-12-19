@@ -1148,6 +1148,21 @@
   // ============================================================
   // 列表渲染
   // ============================================================
+  function renderDownloadStatus(stateEl, downloadStatus) {
+    stateEl.className = 'state';
+    stateEl.textContent = '';
+
+    if (downloadStatus === 'success') {
+      stateEl.textContent = '成功';
+      stateEl.classList.add('ok');
+    } else if (downloadStatus === 'failed') {
+      stateEl.textContent = '失败';
+      stateEl.classList.add('fail');
+    } else if (downloadStatus === 'pending') {
+      stateEl.textContent = '等待';
+    }
+  }
+
   function createItemElement(res, index) {
     const item = document.createElement('div');
     item.className = 'item' + (res.selected ? ' selected' : '');
@@ -1207,16 +1222,7 @@
     tag.textContent = res.sourceType;
 
     const stateEl = document.createElement('span');
-    stateEl.className = 'state';
-    if (res.downloadStatus === 'success') {
-      stateEl.textContent = '成功';
-      stateEl.classList.add('ok');
-    } else if (res.downloadStatus === 'failed') {
-      stateEl.textContent = '失败';
-      stateEl.classList.add('fail');
-    } else if (res.downloadStatus === 'pending') {
-      stateEl.textContent = '等待';
-    }
+    renderDownloadStatus(stateEl, res.downloadStatus);
 
     item.appendChild(check);
     item.appendChild(idx);
@@ -1339,18 +1345,7 @@
       item.appendChild(stateEl);
     }
 
-    stateEl.className = 'state';
-    stateEl.textContent = '';
-
-    if (res.downloadStatus === 'success') {
-      stateEl.textContent = '成功';
-      stateEl.classList.add('ok');
-    } else if (res.downloadStatus === 'failed') {
-      stateEl.textContent = '失败';
-      stateEl.classList.add('fail');
-    } else if (res.downloadStatus === 'pending') {
-      stateEl.textContent = '等待';
-    }
+    renderDownloadStatus(stateEl, res.downloadStatus);
 
     let retry = item.querySelector('.retry-btn');
     if (res.downloadStatus === 'failed') {
