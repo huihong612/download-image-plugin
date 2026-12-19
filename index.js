@@ -1359,6 +1359,23 @@
       return this.#resources.filter((resource) => resource.selected);
     }
 
+    getFailedItems() {
+      return this.#resources.filter((resource) => resource.downloadStatus === 'failed');
+    }
+
+    selectByRegex(regex) {
+      let matched = 0;
+      for (let i = 0; i < this.#resources.length; i++) {
+        const resource = this.#resources[i];
+        regex.lastIndex = 0;
+        resource.selected = regex.test(resource.normalizedUrl);
+        if (resource.selected) matched++;
+        this.#updateSelection(i, resource);
+      }
+      this.#emit('selection', this.getSelectedItems());
+      return matched;
+    }
+
     on(eventName, listener) {
       if (typeof listener !== 'function') {
         throw new TypeError('事件监听器必须是函数');
@@ -1519,11 +1536,18 @@
       if (!resource) return;
 
       resource.selected = !resource.selected;
-      item.classList.toggle('selected', resource.selected);
-      const check = item.querySelector('.check');
-      if (check) check.textContent = resource.selected ? '✓' : '';
-      renderDOMElementHighlight(index);
+      this.#updateSelection(index, resource);
       this.#emit('selection', this.getSelectedItems());
+    }
+
+    #updateSelection(index, resource) {
+      const item = this.#list.querySelector('.item[data-id="' + index + '"]');
+      if (item) {
+        item.classList.toggle('selected', resource.selected);
+        const check = item.querySelector('.check');
+        if (check) check.textContent = resource.selected ? '✓' : '';
+      }
+      renderDOMElementHighlight(index);
     }
   }
 
@@ -1617,18 +1641,13 @@
     }
 
     #updateStats() {
-      const resources = this.#resourceList.getItems();
-      const selectedCount = this.#resourceList.getSelectedItems().length;
-      let failedCount = 0;
-      for (let i = 0; i < resources.length; i++) {
-        const resource = resources[i];
-        if (resource.downloadStatus === 'failed') failedCount++;
-      }
-
-      this.#statusBar.setResourceStats(resources.length, selectedCount, failedCount);
-      this.#refs.retryFailedButton.disabled = this.#downloading || failedCount === 0;
-      this.#refs.retryFailedButton.textContent = failedCount > 0
-          ? '重试失败(' + failedCount + ')'
+      const total = this.#resourceList.getItems().length;
+      const selected = this.#resourceList.getSelectedItems().length;
+      const failed = this.#resourceList.getFailedItems().length;
+      this.#statusBar.setResourceStats(total, selected, failed);
+      this.#refs.retryFailedButton.disabled = this.#downloading || failed === 0;
+      this.#refs.retryFailedButton.textContent = failed > 0
+          ? '重试失败(' + failed + ')'
           : '重试失败';
     }
 
@@ -1680,16 +1699,7 @@
         return;
       }
 
-      let matched = 0;
-      const resources = this.#resourceList.getItems();
-      for (let i = 0; i < resources.length; i++) {
-        const resource = resources[i];
-        resource.selected = re.test(resource.normalizedUrl);
-        if (resource.selected) matched++;
-      }
-
-      this.#resourceList.load(resources);
-      this.#updateStats();
+      const matched = this.#resourceList.selectByRegex(re);
       this.#setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
     }
 
@@ -1752,7 +1762,7 @@
 
     async #retryFailed() {
       if (this.#downloading) return;
-      const failed = this.#resourceList.getItems().filter((resource) => resource.downloadStatus === 'failed');
+      const failed = this.#resourceList.getFailedItems();
       if (!failed.length) {
         this.#setStatus('没有失败项目', true);
         return;
