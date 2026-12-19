@@ -1,0 +1,1943 @@
+// ==UserScript==
+// @name         漫画图片批量提取打包
+// @namespace    https://example.local/manga-zip-helper
+// @version      2.3.1
+// @description  手动采集当前页面已加载图片，正则筛选，批量下载并打包为包含 error_log.txt 的 ZIP（ZIP32/Store/CRC32 手写实现）
+// @author       -
+// @match        *://*/*
+// @grant        none
+// @run-at       document-idle
+// @noframes
+// @license      MIT
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ============================================================
+  // 常量
+  // ============================================================
+  const SCRIPT_ID = 'manga-zip-helper';
+  const REGEX_KEY_PREFIX = 'manga_zip_regex_';
+  const BALL_POS_KEY = 'manga_zip_ball_pos';
+  const SUPPORTED_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'ico']);
+  const PAGE_SIZE = 100;
+  const FETCH_TIMEOUT = 30000;
+  const MAX_RETRIES = 2;
+  const MAX_DIAGNOSTICS = 300;
+  const ZIP32_MAX = 0xFFFFFFFF;
+  const ZIP_MAX_ENTRIES = 65535;
+  const BALL_SIZE = 52;
+
+  const LAZY_ATTRS = [
+    'data-src',
+    'data-original',
+    'data-lazy-src',
+    'data-original-src',
+    'data-url',
+    'data-echo',
+    'data-lazy',
+    'data-img',
+    'data-image',
+    'data-original-image',
+    'data-srcset',
+    'data-lazy-srcset'
+  ];
+
+  // ============================================================
+  // 基础工具
+  // ============================================================
+  function nowIso() {
+    return new Date().toISOString();
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  function yieldToUI() {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, 0);
+    });
+  }
+
+  function clamp(v, min, max) {
+    if (max < min) max = min;
+    return Math.min(max, Math.max(min, v));
+  }
+
+  function getOrigin() {
+    try {
+      if (location.origin && location.origin !== 'null') return location.origin;
+      return location.protocol + '//' + location.host;
+    } catch (e) {
+      return 'unknown';
+    }
+  }
+
+  function lsGet(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      return v == null ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function lsSet(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 转义正则特殊字符。
+   * 注意：需求禁止生成结果包含 "|"，因此对 "|" 使用 \x7c 表示。
+   */
+  function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\|]/g, function (ch) {
+      if (ch === '|') return '\\x7c';
+      return '\\' + ch;
+    });
+  }
+
+  function randomString(len) {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    let out = '';
+    try {
+      const arr = new Uint32Array(len);
+      crypto.getRandomValues(arr);
+      for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+    } catch (e) {
+      for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+  }
+
+  // ============================================================
+  // 错误类
+  // ============================================================
+  class ZipLimitError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = 'ZipLimitError';
+    }
+  }
+
+  class ZipError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = 'ZipError';
+    }
+  }
+
+  // ============================================================
+  // 全局状态
+  // ============================================================
+  const state = {
+    resources: [],
+    originals: [],
+    page: 0,
+    selectedCount: 0,
+    downloading: false,
+    diagnostics: [],
+    lastZipUrl: null
+  };
+
+  const ui = {};
+
+  // ============================================================
+  // 诊断错误记录（写入 ZIP 内 error_log.txt）
+  // ============================================================
+  function addDiagnostic(stage, type, extra) {
+    extra = extra || {};
+    if (state.diagnostics.length >= MAX_DIAGNOSTICS) {
+      state.diagnostics.shift();
+    }
+    state.diagnostics.push({
+      time: nowIso(),
+      stage: stage,
+      url: extra.url || '',
+      type: type,
+      httpStatus: extra.httpStatus != null ? extra.httpStatus : null,
+      retryCount: extra.retryCount != null ? extra.retryCount : null,
+      result: extra.result || '失败'
+    });
+  }
+
+  // ============================================================
+  // 图片 URL 处理
+  // ============================================================
+  function extractCssUrls(cssText) {
+    const out = [];
+    if (!cssText) return out;
+    const re = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
+    let m;
+    while ((m = re.exec(cssText))) {
+      const u = m[2];
+      if (u) out.push(u);
+    }
+    return out;
+  }
+
+  function parseSrcset(srcset) {
+    const out = [];
+    if (!srcset) return out;
+    const parts = String(srcset).split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i].trim();
+      if (!part) continue;
+      const url = part.split(/\s+/)[0];
+      if (url) out.push(url);
+    }
+    return out;
+  }
+
+  function getExtensionFromContentType(contentType) {
+    const type = String(contentType || '').split(';')[0].trim().toLowerCase();
+    const extensions = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/avif': 'avif',
+      'image/bmp': 'bmp',
+      'image/x-icon': 'ico',
+      'image/vnd.microsoft.icon': 'ico'
+    };
+    return extensions[type] || '';
+  }
+
+  function getExtensionFromImageData(bytes) {
+    if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'jpg';
+    if (
+        bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 &&
+        bytes[2] === 0x4E && bytes[3] === 0x47 && bytes[4] === 0x0D &&
+        bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A
+    ) return 'png';
+    if (bytes.length >= 6) {
+      const signature = String.fromCharCode.apply(null, bytes.subarray(0, 6));
+      if (signature === 'GIF87a' || signature === 'GIF89a') return 'gif';
+    }
+    if (bytes.length >= 12) {
+      const riff = String.fromCharCode.apply(null, bytes.subarray(0, 4));
+      const webp = String.fromCharCode.apply(null, bytes.subarray(8, 12));
+      if (riff === 'RIFF' && webp === 'WEBP') return 'webp';
+      const boxType = String.fromCharCode.apply(null, bytes.subarray(4, 8));
+      const brand = String.fromCharCode.apply(null, bytes.subarray(8, 12));
+      if (boxType === 'ftyp' && (brand === 'avif' || brand === 'avis')) return 'avif';
+    }
+    if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4D) return 'bmp';
+    if (bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) return 'ico';
+    return '';
+  }
+
+  function addCandidate(rawUrl, sourceType, map) {
+    if (!rawUrl) return;
+    const trimmed = String(rawUrl).trim();
+    if (!trimmed) return;
+    if (/^(data:|blob:|javascript:|about:)/i.test(trimmed)) return;
+
+    let parsed;
+    try {
+      parsed = new URL(trimmed, document.baseURI);
+    } catch (e) {
+      // 隐私要求：不记录原始 URL
+      addDiagnostic('资源采集', 'URL 解析异常', { result: '跳过' });
+      return;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+
+    // normalizedUrl：去除 query 和 hash，用于匹配、去重和日志
+    const normalizedUrl = parsed.origin + parsed.pathname;
+
+    const extMatch = parsed.pathname.match(/\.([a-zA-Z0-9]+)$/);
+    const detectedExt = extMatch ? extMatch[1].toLowerCase() : '';
+    const imageSource = sourceType === 'img' || sourceType === 'css-inline' ||
+        sourceType === 'css' || sourceType === 'srcset' || sourceType === 'lazy-srcset' ||
+        sourceType === 'lazy-img' || sourceType === 'lazy';
+    if (detectedExt && !SUPPORTED_EXTS.has(detectedExt) &&
+        (!imageSource || detectedExt === 'svg')) return;
+    const ext = SUPPORTED_EXTS.has(detectedExt) ? detectedExt : '';
+
+    if (map.has(normalizedUrl)) return;
+
+    const resource = {
+      index: state.resources.length,
+      originalUrl: parsed.href, // 保留 query/hash，用于下载
+      normalizedUrl: normalizedUrl,
+      pathname: parsed.pathname,
+      ext: ext,
+      sourceType: sourceType || 'unknown',
+      width: null,
+      height: null,
+      thumbnailFailed: false,
+      selected: false,
+      downloadStatus: null,
+      lastError: null
+    };
+
+    map.set(normalizedUrl, resource);
+    state.resources.push(resource);
+  }
+
+  // ============================================================
+  // 手动扫描页面
+  // ============================================================
+  async function scanPage() {
+    const map = new Map();
+    state.resources = [];
+    state.originals = [];
+    state.page = 0;
+    state.selectedCount = 0;
+
+    // document.images 提供页面中的 <img> 集合；全 DOM 遍历仍用于背景图和懒加载属性。
+    const imageElements = new Set(Array.prototype.slice.call(document.images));
+    const elements = document.querySelectorAll('*');
+
+    const ignoreTags = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE']);
+    for (let idx = 0; idx < elements.length; idx++) {
+      const el = elements[idx];
+      const tag = el.tagName;
+      const length = state.resources.length;
+
+      if (ignoreTags.has(tag)) {
+        continue;
+      }
+
+      try {
+        // 第一优先级：img 当前使用的地址
+        if (tag === 'IMG' && imageElements.has(el)) {
+          const main = el.currentSrc || el.src || el.getAttribute('src') || '';
+          if (main) addCandidate(main, 'img', map);
+        }
+
+        // 第二优先级：CSS 背景图片（inline + computed）
+        let inlineBg = '';
+        try {
+          inlineBg = el.style && el.style.backgroundImage ? el.style.backgroundImage : '';
+        } catch (e) {}
+        if (inlineBg && inlineBg !== 'none' && inlineBg.toLowerCase().indexOf('url(') !== -1) {
+          const urls = extractCssUrls(inlineBg);
+          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css-inline', map);
+        }
+
+        let computedBg = '';
+        try {
+          computedBg = getComputedStyle(el).backgroundImage;
+        } catch (e) {}
+        if (computedBg && computedBg !== 'none' && computedBg.toLowerCase().indexOf('url(') !== -1) {
+          const urls = extractCssUrls(computedBg);
+          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css', map);
+        }
+
+        // 第三优先级：常见懒加载属性
+        for (let i = 0; i < LAZY_ATTRS.length; i++) {
+          const attr = LAZY_ATTRS[i];
+          if (el.hasAttribute && el.hasAttribute(attr)) {
+            const val = el.getAttribute(attr);
+            if (val) {
+              if (attr.indexOf('srcset') !== -1) {
+                const urls = parseSrcset(val);
+                for (let j = 0; j < urls.length; j++) addCandidate(urls[j], 'lazy-srcset', map);
+              } else {
+                addCandidate(val, tag === 'IMG' ? 'lazy-img' : 'lazy', map);
+              }
+            }
+          }
+        }
+
+        // 第四优先级：srcset 补充
+        if (tag === 'IMG') {
+          const main = el.currentSrc || el.src || el.getAttribute('src') || '';
+          const mainUsable = main && !/^(data:|blob:)/i.test(main.trim());
+          if (!mainUsable && el.getAttribute('srcset')) {
+            const urls = parseSrcset(el.getAttribute('srcset'));
+            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map);
+          }
+        } else if (tag === 'SOURCE') {
+          const srcset = el.getAttribute('srcset');
+          if (srcset) {
+            const urls = parseSrcset(srcset);
+            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map);
+          }
+        }
+      } catch (e) {
+        addDiagnostic('资源采集', 'DOM 资源提取异常', { result: '跳过' });
+      }
+
+      // 关联资源和DOM组件
+      if (state.resources.length > length) {
+        const id = Math.random().toString(36).substring(2).padEnd(8, '0').substring(0, 8);
+        el.setAttribute('data-xh-id', id);
+        state.originals.push(id);
+      }
+
+      // 大页面扫描时定期让出主线程，避免界面完全卡死
+      if (idx > 0 && idx % 200 === 0) {
+        await yieldToUI();
+      }
+    }
+
+    state.selectedCount = 0;
+  }
+
+  // ============================================================
+  // 反向推导正则
+  // ============================================================
+  function detectDatePattern(middles) {
+    const nonEmpty = middles.filter(function (m) { return m !== ''; });
+    if (!nonEmpty.length) return null;
+
+    const patterns = [
+      { re: /^\d{4}-\d{2}-\d{2}$/, out: '\\d{4}-\\d{2}-\\d{2}' },
+      { re: /^\d{4}_\d{2}_\d{2}$/, out: '\\d{4}_\\d{2}_\\d{2}' },
+      { re: /^\d{4}\.\d{2}\.\d{2}$/, out: '\\d{4}\\.\\d{2}\\.\\d{2}' }
+    ];
+
+    for (let i = 0; i < patterns.length; i++) {
+      if (nonEmpty.every(function (m) { return patterns[i].re.test(m); })) {
+        return patterns[i].out;
+      }
+    }
+
+    // 宽松日期：4 位年 + 可选分隔 + 2 位月 + 可选分隔 + 2 位日
+    if (nonEmpty.every(function (m) { return /^\d{4}[-_]?\d{2}[-_]?\d{2}$/.test(m); })) {
+      return '\\d{4}[-_]?\\d{2}[-_]?\\d{2}';
+    }
+
+    return null;
+  }
+
+  function deriveSegmentPattern(vals) {
+    // 避免任何情况下生成 "|"
+    if (vals.some(function (v) { return v.indexOf('|') !== -1; })) {
+      return '[^/]+';
+    }
+
+    const minLen = Math.min.apply(null, vals.map(function (v) { return v.length; }));
+
+    let prefixLen = 0;
+    while (
+        prefixLen < minLen &&
+        vals.every(function (v) { return v[prefixLen] === vals[0][prefixLen]; })
+        ) {
+      prefixLen++;
+    }
+
+    let suffixLen = 0;
+    while (
+        suffixLen < minLen - prefixLen &&
+        vals.every(function (v) {
+          return v[v.length - 1 - suffixLen] === vals[0][vals[0].length - 1 - suffixLen];
+        })
+        ) {
+      suffixLen++;
+    }
+
+    const prefix = vals[0].slice(0, prefixLen);
+    const suffix = suffixLen > 0 ? vals[0].slice(vals[0].length - suffixLen) : '';
+    const middles = vals.map(function (v) {
+      return v.slice(prefixLen, v.length - suffixLen);
+    });
+
+    let midPattern = '';
+    const allEmpty = middles.every(function (m) { return m === ''; });
+
+    if (!allEmpty) {
+      const hasEmpty = middles.some(function (m) { return m === ''; });
+      const allDigits = middles.every(function (m) { return m === '' || /^\d+$/.test(m); });
+
+      if (allDigits) {
+        // 数字部分优先使用 \d+
+        midPattern = hasEmpty ? '\\d*' : '\\d+';
+      } else {
+        const datePattern = detectDatePattern(middles);
+        if (datePattern) {
+          midPattern = datePattern;
+        } else {
+          // 段内通配，避免跨 "/"
+          midPattern = hasEmpty ? '[^/]*' : '[^/]+';
+        }
+      }
+    }
+
+    let result = escapeRegExp(prefix) + midPattern + escapeRegExp(suffix);
+
+    // 最终保底，确保不包含 "|"
+    if (result.indexOf('|') !== -1) result = '[^/]+';
+    return result;
+  }
+
+  function deriveRegex(urls) {
+    const arrays = urls.map(function (u) { return u.split('/'); });
+    const minLen = Math.min.apply(null, arrays.map(function (a) { return a.length; }));
+
+    // 1. 找所有 URL 相同的公共前缀段
+    let prefixLen = 0;
+    while (prefixLen < minLen) {
+      const seg = arrays[0][prefixLen];
+      if (arrays.every(function (a) { return a[prefixLen] === seg; })) {
+        prefixLen++;
+      } else {
+        break;
+      }
+    }
+
+    const allSameLength = arrays.every(function (a) { return a.length === arrays[0].length; });
+
+    // 只有一张图片，或所有 URL 完全一致：精确匹配
+    if (prefixLen === arrays[0].length && allSameLength) {
+      return escapeRegExp(urls[0]);
+    }
+
+    const out = [];
+    for (let i = 0; i < prefixLen; i++) {
+      out.push(escapeRegExp(arrays[0][i]));
+    }
+
+    const maxLen = Math.max.apply(null, arrays.map(function (a) { return a.length; }));
+    let endedByMissing = false;
+
+    for (let i = prefixLen; i < maxLen; i++) {
+      const vals = arrays.map(function (a) {
+        return i < a.length ? a[i] : null;
+      });
+
+      // URL 段数不同：剩余部分用可选通配容错
+      if (vals.some(function (v) { return v === null; })) {
+        endedByMissing = true;
+        break;
+      }
+
+      const allSame = vals.every(function (v) { return v === vals[0]; });
+      if (allSame) {
+        out.push(escapeRegExp(vals[0]));
+      } else {
+        out.push(deriveSegmentPattern(vals));
+      }
+    }
+
+    let result = out.join('/');
+    if (endedByMissing) {
+      if (!result) result = '.*';
+      else result += '(?:/.*)?';
+    }
+
+    // 严格禁止结果包含 "|"
+    if (result.indexOf('|') !== -1) {
+      result = result.replace(/\|/g, '\\x7c');
+    }
+    return result;
+  }
+
+  // ============================================================
+  // CRC32 / DOS 时间 / ZIP32
+  // ============================================================
+  const CRC_TABLE = (function () {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function crc32(data) {
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < data.length; i++) {
+      crc = CRC_TABLE[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function getDosDateTime(date) {
+    const year = Math.max(1980, Math.min(2107, date.getFullYear()));
+    const month = date.getMonth() + 1;
+    const day = date.getDate();
+    const hours = date.getHours();
+    const minutes = date.getMinutes();
+    const seconds = Math.floor(date.getSeconds() / 2);
+
+    const time = (hours << 11) | (minutes << 5) | seconds;
+    const dateVal = ((year - 1980) << 9) | (month << 5) | day;
+    return { time: time, date: dateVal };
+  }
+
+  /**
+   * 生成 ZIP32（Store，不压缩）。
+   * entries: [{ name: string, data: Uint8Array }]
+   * 返回 Blob。
+   */
+  async function buildZip(entries, onProgress) {
+    const encoder = new TextEncoder();
+    const dos = getDosDateTime(new Date());
+    const totalEntries = entries.length;
+
+    if (totalEntries > ZIP_MAX_ENTRIES) {
+      throw new ZipLimitError('ZIP 条目数量超过 ZIP32 限制（65535）');
+    }
+
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+
+    // ---------- Local File Headers + 文件数据 ----------
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const nameBytes = encoder.encode(entry.name);
+
+      if (nameBytes.length > 0xFFFF) {
+        throw new ZipLimitError('ZIP 内文件名过长');
+      }
+
+      const data = entry.data instanceof Uint8Array
+          ? entry.data
+          : new Uint8Array(entry.data);
+
+      if (data.length >= ZIP32_MAX) {
+        throw new ZipLimitError('单个文件超过 ZIP32 大小限制');
+      }
+
+      let crc;
+      try {
+        crc = crc32(data);
+      } catch (e) {
+        throw new ZipError('CRC32 计算异常');
+      }
+
+      const localHeaderSize = 30 + nameBytes.length;
+
+      if (offset + localHeaderSize + data.length >= ZIP32_MAX) {
+        throw new ZipLimitError('ZIP 总大小超过 ZIP32 限制');
+      }
+
+      const header = new Uint8Array(localHeaderSize);
+      const dv = new DataView(header.buffer);
+
+      dv.setUint32(0, 0x04034b50, true); // Local File Header 签名
+      dv.setUint16(4, 20, true);         // version needed
+      dv.setUint16(6, 0x0800, true);     // UTF-8 文件名
+      dv.setUint16(8, 0, true);          // Store
+      dv.setUint16(10, dos.time, true);
+      dv.setUint16(12, dos.date, true);
+      dv.setUint32(14, crc, true);
+      dv.setUint32(18, data.length, true);
+      dv.setUint32(22, data.length, true);
+      dv.setUint16(26, nameBytes.length, true);
+      dv.setUint16(28, 0, true);         // extra length
+      header.set(nameBytes, 30);
+
+      chunks.push(header);
+      chunks.push(data);
+
+      central.push({
+        nameBytes: nameBytes,
+        crc: crc,
+        size: data.length,
+        offset: offset,
+        time: dos.time,
+        date: dos.date
+      });
+
+      offset += localHeaderSize + data.length;
+
+      if (onProgress) {
+        onProgress(Math.floor(((i + 1) / totalEntries) * 100));
+      }
+
+      if (i % 5 === 0) {
+        await yieldToUI();
+      }
+    }
+
+    // ---------- Central Directory ----------
+    const cdStart = offset;
+
+    for (let i = 0; i < central.length; i++) {
+      const c = central[i];
+      const centralHeaderSize = 46 + c.nameBytes.length;
+
+      if (offset + centralHeaderSize >= ZIP32_MAX) {
+        throw new ZipLimitError('ZIP Central Directory 超过 ZIP32 限制');
+      }
+
+      const header = new Uint8Array(centralHeaderSize);
+      const dv = new DataView(header.buffer);
+
+      dv.setUint32(0, 0x02014b50, true); // Central Directory 签名
+      dv.setUint16(4, 20, true);         // version made by
+      dv.setUint16(6, 20, true);         // version needed
+      dv.setUint16(8, 0x0800, true);     // UTF-8
+      dv.setUint16(10, 0, true);         // Store
+      dv.setUint16(12, c.time, true);
+      dv.setUint16(14, c.date, true);
+      dv.setUint32(16, c.crc, true);
+      dv.setUint32(20, c.size, true);
+      dv.setUint32(24, c.size, true);
+      dv.setUint16(28, c.nameBytes.length, true);
+      dv.setUint16(30, 0, true);         // extra
+      dv.setUint16(32, 0, true);         // comment
+      dv.setUint16(34, 0, true);         // disk number start
+      dv.setUint16(36, 0, true);         // internal attrs
+      dv.setUint32(38, 0, true);         // external attrs
+      dv.setUint32(42, c.offset, true);  // local header offset
+      header.set(c.nameBytes, 46);
+
+      chunks.push(header);
+      offset += centralHeaderSize;
+    }
+
+    const cdSize = offset - cdStart;
+
+    if (central.length > ZIP_MAX_ENTRIES) {
+      throw new ZipLimitError('ZIP 条目数量超过 ZIP32 限制');
+    }
+    if (cdStart >= ZIP32_MAX || cdSize >= ZIP32_MAX) {
+      throw new ZipLimitError('ZIP Central Directory 超过 ZIP32 限制');
+    }
+
+    // ---------- End of Central Directory ----------
+    const eocdSize = 22;
+    if (offset + eocdSize >= ZIP32_MAX) {
+      throw new ZipLimitError('ZIP 总大小超过 ZIP32 限制');
+    }
+
+    const eocd = new Uint8Array(eocdSize);
+    const dv = new DataView(eocd.buffer);
+
+    dv.setUint32(0, 0x06054b50, true);       // EOCD 签名
+    dv.setUint16(4, 0, true);                // disk number
+    dv.setUint16(6, 0, true);                // CD disk
+    dv.setUint16(8, central.length, true);   // entries on disk
+    dv.setUint16(10, central.length, true);  // total entries
+    dv.setUint32(12, cdSize, true);
+    dv.setUint32(16, cdStart, true);
+    dv.setUint16(20, 0, true);               // comment length
+    chunks.push(eocd);
+
+    if (onProgress) onProgress(100);
+
+    return new Blob(chunks, { type: 'application/zip' });
+  }
+
+  // ============================================================
+  // 错误日志
+  // ============================================================
+  function buildErrorLog(info) {
+    const lines = [];
+    lines.push('漫画图片批量下载错误日志');
+    lines.push('========================');
+    lines.push('任务开始时间: ' + info.startTime.toISOString());
+    lines.push('任务结束时间: ' + info.endTime.toISOString());
+    lines.push('网站 origin: ' + info.origin);
+    lines.push('资源池总数: ' + info.poolTotal);
+    lines.push('用户选中数量: ' + info.selectedCount);
+    lines.push('下载成功数量: ' + info.successCount);
+    lines.push('下载失败数量: ' + info.failCount);
+    lines.push('ZIP 内图片数量: ' + info.zipImageCount);
+    lines.push('');
+    lines.push('错误记录:');
+
+    if (!info.errors || info.errors.length === 0) {
+      lines.push('无错误记录');
+    } else {
+      for (let i = 0; i < info.errors.length; i++) {
+        const e = info.errors[i];
+        let line = '[' + (e.time || '') + '] 阶段=' + (e.stage || '') +
+            ' | URL=' + (e.url || '(无)') +
+            ' | 类型=' + (e.type || '');
+
+        if (e.httpStatus != null) line += ' | HTTP状态=' + e.httpStatus;
+        if (e.retryCount != null) line += ' | 重试次数=' + e.retryCount;
+        line += ' | 结果=' + (e.result || '');
+        lines.push(line);
+      }
+    }
+
+    lines.push('');
+    lines.push('说明: 日志仅使用标准化 URL（已去除 query 和 hash），不记录 Cookie、Token 等敏感信息。');
+    return lines.join('\n');
+  }
+
+  // ============================================================
+  // 下载
+  // ============================================================
+  async function downloadWithRetry(res, taskErrors) {
+    const maxAttempts = MAX_RETRIES + 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(function () {
+        timedOut = true;
+        controller.abort();
+      }, FETCH_TIMEOUT);
+
+      try {
+        const response = await fetch(res.originalUrl, {
+          method: 'GET',
+          signal: controller.signal,
+          credentials: 'same-origin',
+          cache: 'default'
+        });
+
+        if (!response.ok) {
+          const err = new Error('HTTP ' + response.status);
+          err.httpStatus = response.status;
+          throw err;
+        }
+
+        const buffer = await response.arrayBuffer();
+        if (!res.ext) {
+          const bytes = new Uint8Array(buffer);
+          res.ext = getExtensionFromContentType(response.headers.get('Content-Type')) ||
+              getExtensionFromImageData(bytes);
+          if (!res.ext) {
+            const err = new Error('无法识别的图片格式');
+            err.name = 'UnsupportedImageTypeError';
+            throw err;
+          }
+        }
+        clearTimeout(timer);
+        return { ok: true, buffer: buffer };
+      } catch (err) {
+        clearTimeout(timer);
+
+        let errorType;
+        let httpStatus = null;
+
+        if (timedOut || (err && err.name === 'AbortError')) {
+          errorType = '下载超时';
+        } else if (err && err.httpStatus) {
+          errorType = 'HTTP 请求失败';
+          httpStatus = err.httpStatus;
+        } else if (err && err.name === 'UnsupportedImageTypeError') {
+          errorType = '不支持或无法识别的图片格式';
+        } else if (err && err.name === 'TypeError') {
+          // 浏览器无法准确区分 CORS 与其他网络错误，不伪造具体原因
+          errorType = '网络访问异常';
+        } else {
+          errorType = '图片数据读取异常';
+        }
+
+        const isLast = attempt === maxAttempts - 1;
+
+        taskErrors.push({
+          time: nowIso(),
+          stage: '下载',
+          url: res.normalizedUrl,
+          type: errorType,
+          httpStatus: httpStatus,
+          retryCount: attempt,
+          result: isLast ? '失败' : '将重试'
+        });
+
+        if (isLast) {
+          return {
+            ok: false,
+            errorType: errorType,
+            httpStatus: httpStatus,
+            attempts: attempt + 1
+          };
+        }
+
+        await sleep(500 * (attempt + 1));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return { ok: false, errorType: '未知错误', attempts: maxAttempts };
+  }
+
+  async function runPool(items, limit, worker) {
+    let next = 0;
+    const count = Math.min(Math.max(1, limit), items.length);
+    const workers = [];
+
+    for (let w = 0; w < count; w++) {
+      workers.push((async function () {
+        while (true) {
+          const i = next++;
+          if (i >= items.length) break;
+          await worker(items[i], i);
+        }
+      })());
+    }
+
+    await Promise.all(workers);
+  }
+
+  function getConcurrency() {
+    let v = 3;
+    try {
+      v = parseInt(ui.concurrencySelect.value, 10);
+    } catch (e) {}
+    if (isNaN(v)) v = 3;
+    if (v < 1) v = 1;
+    if (v > 5) v = 5;
+    return v;
+  }
+
+  // ============================================================
+  // 下载任务主流程
+  // ============================================================
+  async function runDownloadTask(items) {
+    if (state.downloading) return;
+    if (!items.length) {
+      setStatus('没有可下载的图片', true);
+      return;
+    }
+
+    state.downloading = true;
+    setDownloadingUI(true);
+
+    const startTime = new Date();
+    const total = items.length;
+    let done = 0;
+    let successCount = 0;
+    let failCount = 0;
+
+    // 包含采集/正则等阶段诊断错误，以及本次下载错误
+    const taskErrors = state.diagnostics.slice();
+
+    for (let i = 0; i < items.length; i++) {
+      items[i].downloadStatus = 'pending';
+      items[i].lastError = null;
+    }
+
+    setStatus('开始下载 ' + total + ' 张图片...');
+    ui.progressEl.textContent = '下载进度：已下载 0/' + total;
+    ui.packEl.textContent = '打包进度：等待';
+    renderList();
+    updateStats();
+
+    const concurrency = getConcurrency();
+    const results = new Array(total);
+
+    try {
+      await runPool(items, concurrency, async function (res, index) {
+        const result = await downloadWithRetry(res, taskErrors);
+        results[index] = result;
+
+        if (result.ok) {
+          res.downloadStatus = 'success';
+          res.lastError = null;
+          successCount++;
+        } else {
+          res.downloadStatus = 'failed';
+          res.lastError = result.errorType;
+          failCount++;
+        }
+
+        done++;
+        ui.progressEl.textContent = '下载进度：已下载 ' + done + '/' + total;
+        ui.failEl.textContent = '失败：' + failCount;
+        updateItemStatusInList(res);
+      });
+
+      // 按 items 顺序收集成功图片
+      const successItems = [];
+      for (let i = 0; i < items.length; i++) {
+        const r = items[i];
+        if (r.downloadStatus === 'success' && results[i] && results[i].buffer) {
+          successItems.push({
+            resource: r,
+            data: new Uint8Array(results[i].buffer)
+          });
+        }
+      }
+
+      const endTime = new Date();
+
+      const logText = buildErrorLog({
+        startTime: startTime,
+        endTime: endTime,
+        origin: getOrigin(),
+        poolTotal: state.resources.length,
+        selectedCount: total,
+        successCount: successCount,
+        failCount: failCount,
+        zipImageCount: successItems.length,
+        errors: taskErrors
+      });
+
+      setStatus('正在生成 ZIP...');
+
+      const entries = [];
+      for (let i = 0; i < successItems.length; i++) {
+        const item = successItems[i];
+        const name = String(i + 1).padStart(3, '0') + '.' + item.resource.ext;
+        entries.push({ name: name, data: item.data });
+      }
+
+      // error_log.txt 位于 ZIP 根目录，参与 CRC32 和 ZIP 条目统计
+      entries.push({
+        name: 'error_log.txt',
+        data: new TextEncoder().encode(logText)
+      });
+
+      const zipBlob = await buildZip(entries, function (percent) {
+        ui.packEl.textContent = '打包进度：打包中 ' + percent + '%';
+      });
+
+      ui.packEl.textContent = '打包进度：100%';
+
+      const zipName = 'manga_' + randomString(8) + '.zip';
+      const url = URL.createObjectURL(zipBlob);
+      createDownloadLink(url, zipName);
+
+      setStatus(
+          '完成：成功 ' + successCount + ' 张，失败 ' + failCount +
+          ' 张。ZIP 已生成。'
+      );
+    } catch (err) {
+      if (err && err.name === 'ZipLimitError') {
+        addDiagnostic('ZIP 打包', 'ZIP32 容量限制异常', { result: '失败' });
+        setStatus(
+            'ZIP32 容量超限：' + (err.message || '') +
+            '。请减少图片数量后分批下载。',
+            true
+        );
+      } else {
+        addDiagnostic('ZIP 打包', 'ZIP 生成异常', { result: '失败' });
+        setStatus(
+            '打包失败：' + (err && err.message ? err.message : '未知错误'),
+            true
+        );
+      }
+      ui.packEl.textContent = '打包进度：失败';
+    } finally {
+      state.downloading = false;
+      setDownloadingUI(false);
+      renderList();
+      updateStats();
+    }
+  }
+
+  async function downloadSelected() {
+    if (state.downloading) return;
+    const selected = state.resources.filter(function (r) { return r.selected; });
+    if (!selected.length) {
+      setStatus('请先选择要下载的图片', true);
+      return;
+    }
+    await runDownloadTask(selected);
+  }
+
+  async function retryFailed() {
+    if (state.downloading) return;
+    const failed = state.resources.filter(function (r) {
+      return r.downloadStatus === 'failed';
+    });
+    if (!failed.length) {
+      setStatus('没有失败项目', true);
+      return;
+    }
+    await runDownloadTask(failed);
+  }
+
+  async function retrySingle(index) {
+    if (state.downloading) return;
+    const res = state.resources[index];
+    if (!res) return;
+    if (res.downloadStatus !== 'failed') {
+      setStatus('该图片当前不是失败状态', true);
+      return;
+    }
+    await runDownloadTask([res]);
+  }
+
+  function createDownloadLink(url, name) {
+    // 新 ZIP 成功生成后再释放旧 Blob URL
+    if (state.lastZipUrl) {
+      try {
+        URL.revokeObjectURL(state.lastZipUrl);
+      } catch (e) {}
+    }
+    state.lastZipUrl = url;
+
+    const area = ui.downloadArea;
+    area.innerHTML = '';
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.textContent = '下载 ZIP：' + name;
+    a.className = 'download-link';
+    area.appendChild(a);
+
+    // 尝试自动触发；若浏览器拦截，用户仍可点击/长按链接
+    try {
+      a.click();
+    } catch (e) {}
+  }
+
+  // ============================================================
+  // 正则功能
+  // ============================================================
+  function initRegex() {
+    const key = REGEX_KEY_PREFIX + getOrigin();
+    const saved = lsGet(key, null);
+    ui.regexInput.value = saved != null ? saved : '.*';
+  }
+
+  function positiveMatch() {
+    if (state.downloading) {
+      setStatus('下载任务进行中，请稍候', true);
+      return;
+    }
+
+    const pattern = ui.regexInput.value;
+    let re;
+
+    try {
+      // 完整匹配；不添加任何 flags，区分大小写
+      re = new RegExp('^(?:' + pattern + ')$');
+    } catch (err) {
+      addDiagnostic('正则筛选', '正则表达式异常', { result: '失败' });
+      setStatus(
+          '正则表达式无效：' + (err && err.message ? err.message : '语法错误'),
+          true
+      );
+      return;
+    }
+
+    let matched = 0;
+    for (let i = 0; i < state.resources.length; i++) {
+      const r = state.resources[i];
+      r.selected = re.test(r.normalizedUrl);
+      if (r.selected) matched++;
+    }
+
+    state.selectedCount = matched;
+    renderList();
+    updateStats();
+    setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
+  }
+
+  function reverseDerive() {
+    const selected = state.resources.filter(function (r) { return r.selected; });
+    if (!selected.length) {
+      setStatus('请先选择图片，再进行反向推导', true);
+      return;
+    }
+
+    try {
+      const urls = selected.map(function (r) { return r.normalizedUrl; });
+      const regex = deriveRegex(urls);
+      ui.regexInput.value = regex;
+      setStatus('已生成正则并回填输入框，请点击正向匹配');
+    } catch (err) {
+      addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
+      setStatus(
+          '反向推导失败：' + (err && err.message ? err.message : '未知错误'),
+          true
+      );
+    }
+  }
+
+  function saveRegex() {
+    const key = REGEX_KEY_PREFIX + getOrigin();
+    const ok = lsSet(key, ui.regexInput.value);
+    if (ok) {
+      setStatus('正则表达式已保存');
+    } else {
+      addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
+      setStatus('保存失败：localStorage 不可用', true);
+    }
+  }
+
+  // ============================================================
+  // 列表渲染
+  // ============================================================
+  function createItemElement(res, index) {
+    const item = document.createElement('div');
+    item.className = 'item' + (res.selected ? ' selected' : '');
+    item.dataset.id = String(index);
+
+    const check = document.createElement('span');
+    check.className = 'check';
+    check.textContent = res.selected ? '✓' : '';
+
+    const idx = document.createElement('span');
+    idx.className = 'idx';
+    idx.textContent = String(index + 1).padStart(3, '0');
+
+    const thumbnail = document.createElement('img');
+    thumbnail.className = 'thumbnail';
+    thumbnail.alt = '';
+    thumbnail.loading = 'lazy';
+    thumbnail.decoding = 'async';
+    thumbnail.setAttribute('aria-hidden', 'true');
+
+    const details = document.createElement('div');
+    details.className = 'item-details';
+
+    const url = document.createElement('span');
+    url.className = 'url';
+    url.textContent = res.pathname || res.normalizedUrl;
+    url.title = res.normalizedUrl;
+
+    const dimensions = document.createElement('span');
+    dimensions.className = 'dimensions';
+    dimensions.textContent = res.width && res.height
+        ? res.width + ' × ' + res.height + ' px'
+        : (res.thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
+
+    details.appendChild(url);
+    details.appendChild(dimensions);
+
+    if (res.thumbnailFailed) {
+      thumbnail.hidden = true;
+    } else {
+      thumbnail.addEventListener('load', function () {
+        if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
+        res.width = thumbnail.naturalWidth;
+        res.height = thumbnail.naturalHeight;
+        dimensions.textContent = res.width + ' × ' + res.height + ' px';
+      });
+      thumbnail.addEventListener('error', function () {
+        res.thumbnailFailed = true;
+        thumbnail.hidden = true;
+        dimensions.textContent = '预览不可用';
+      });
+      thumbnail.src = res.originalUrl;
+    }
+
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = res.sourceType;
+
+    const stateEl = document.createElement('span');
+    stateEl.className = 'state';
+    if (res.downloadStatus === 'success') {
+      stateEl.textContent = '成功';
+      stateEl.classList.add('ok');
+    } else if (res.downloadStatus === 'failed') {
+      stateEl.textContent = '失败';
+      stateEl.classList.add('fail');
+    } else if (res.downloadStatus === 'pending') {
+      stateEl.textContent = '等待';
+    }
+
+    item.appendChild(check);
+    item.appendChild(idx);
+    item.appendChild(thumbnail);
+    item.appendChild(details);
+    item.appendChild(tag);
+    item.appendChild(stateEl);
+
+    if (res.downloadStatus === 'failed') {
+      const retry = document.createElement('button');
+      retry.className = 'retry-btn';
+      retry.type = 'button';
+      retry.dataset.retryIndex = String(index);
+      retry.textContent = '重试';
+      item.appendChild(retry);
+    }
+
+    return item;
+  }
+
+  function renderList() {
+    const listEl = ui.list;
+    const total = state.resources.length;
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+    if (state.page >= totalPages) state.page = totalPages - 1;
+    if (state.page < 0) state.page = 0;
+
+    listEl.innerHTML = '';
+
+    if (total === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '尚未加载资源，请点击重新加载。';
+      listEl.appendChild(empty);
+    } else {
+      const start = state.page * PAGE_SIZE;
+      const end = Math.min(total, start + PAGE_SIZE);
+      const frag = document.createDocumentFragment();
+
+      for (let i = start; i < end; i++) {
+        frag.appendChild(createItemElement(state.resources[i], i));
+        renderDOMElementHighlight(i);
+      }
+
+      listEl.appendChild(frag);
+    }
+
+    ui.pageInfo.textContent = total === 0
+        ? '0 / 0'
+        : (state.page + 1) + ' / ' + totalPages;
+
+    ui.prevBtn.disabled = state.page <= 0;
+    ui.nextBtn.disabled = state.page >= totalPages - 1 || total === 0;
+  }
+
+  function renderDOMElementHighlight(i) {
+    // 更新DOM组件状态
+    const el = document.querySelector(`[data-xh-id='${state.originals[i]}']`); // 尝试获取真实 DOM
+    if (el) {
+      if (state.resources[i].selected) {
+        setStyle(el, {border: '1px solid red', padding: '5px'});
+      } else {
+        restoreStyle(el, ['border', 'padding']);
+      }
+    }
+  }
+  /**
+   * 设置元素样式，仅将原本就存在的旧样式备份到 data-xh-style 中
+   * @param {HTMLElement} el - 目标 DOM 节点
+   * @param {Object} styles - 需要设置的样式对象，如 { color: 'red', fontSize: '20px' }
+   */
+  function setStyle(el, styles) {
+    if (!el || !styles) return;
+
+    const backup = {};
+
+    for (const [key, value] of Object.entries(styles)) {
+      // 只有当元素原本就有这个内联样式时，才写入备份
+      if (el.style[key]) {
+        backup[key] = el.style[key];
+      }
+      // 设置新样式
+      el.style[key] = value;
+    }
+
+    // 覆盖写入备份数据
+    el.setAttribute('data-xh-backup', JSON.stringify(backup));
+  }
+
+  /**
+   * 恢复样式：先移除 keys 指定的样式，再从 data-xh-style 中恢复备份，最后删除备份属性
+   * @param {HTMLElement} el - 目标 DOM 节点
+   * @param {Array<string>} keys - 需要处理的样式属性名数组，如 ['color', 'fontSize']
+   */
+  function restoreStyle(el, keys) {
+    if (!el || !keys || !Array.isArray(keys)) return;
+
+    // 第一步：先移除 keys 指定的所有样式
+    keys.forEach(key => el.style.removeProperty(key));
+
+    // 第二步：把备份中里的旧样式放回去
+    const backup = JSON.parse(el.getAttribute('data-xh-backup') || '{}');
+    for (const [key, value] of Object.entries(backup)) {
+      el.style[key] = value;
+    }
+
+    // 第三步：处理完毕后，直接删除备份属性
+    el.removeAttribute('data-xh-backup');
+  }
+
+  function updateItemStatusInList(res) {
+    const item = ui.list.querySelector('.item[data-id="' + res.index + '"]');
+    if (!item) return;
+
+    let stateEl = item.querySelector('.state');
+    if (!stateEl) {
+      stateEl = document.createElement('span');
+      stateEl.className = 'state';
+      item.appendChild(stateEl);
+    }
+
+    stateEl.className = 'state';
+    stateEl.textContent = '';
+
+    if (res.downloadStatus === 'success') {
+      stateEl.textContent = '成功';
+      stateEl.classList.add('ok');
+    } else if (res.downloadStatus === 'failed') {
+      stateEl.textContent = '失败';
+      stateEl.classList.add('fail');
+    } else if (res.downloadStatus === 'pending') {
+      stateEl.textContent = '等待';
+    }
+
+    let retry = item.querySelector('.retry-btn');
+    if (res.downloadStatus === 'failed') {
+      if (!retry) {
+        retry = document.createElement('button');
+        retry.className = 'retry-btn';
+        retry.type = 'button';
+        retry.dataset.retryIndex = String(res.index);
+        retry.textContent = '重试';
+        item.appendChild(retry);
+      }
+    } else if (retry) {
+      retry.remove();
+    }
+  }
+
+  // ============================================================
+  // 选择与统计
+  // ============================================================
+  function refreshSelectedCount() {
+    let n = 0;
+    for (let i = 0; i < state.resources.length; i++) {
+      if (state.resources[i].selected) n++;
+    }
+    state.selectedCount = n;
+    return n;
+  }
+
+  function updateStats() {
+    const selected = refreshSelectedCount();
+    ui.totalEl.textContent = '总数：' + state.resources.length;
+    ui.selectedEl.textContent = '已选：' + selected;
+
+    let failed = 0;
+    for (let i = 0; i < state.resources.length; i++) {
+      if (state.resources[i].downloadStatus === 'failed') failed++;
+    }
+
+    ui.failEl.textContent = '失败：' + failed;
+    ui.retryFailedBtn.disabled = state.downloading || failed === 0;
+    ui.retryFailedBtn.textContent = failed > 0
+        ? '重试失败(' + failed + ')'
+        : '重试失败';
+  }
+
+  // ============================================================
+  // 重新加载
+  // ============================================================
+  async function reloadResources() {
+    if (state.downloading) {
+      setStatus('下载任务进行中，请稍候', true);
+      return;
+    }
+
+    setStatus('正在扫描当前页面已存在的图片资源...');
+    ui.reloadBtn.disabled = true;
+
+    try {
+      await yieldToUI();
+      await scanPage();
+      state.page = 0;
+      renderList();
+      updateStats();
+      setStatus(
+          '已重新加载，资源池共 ' + state.resources.length +
+          ' 张图片。请点击正向匹配进行筛选。'
+      );
+    } catch (err) {
+      addDiagnostic('资源采集', '页面扫描异常', { result: '失败' });
+      setStatus(
+          '采集失败：' + (err && err.message ? err.message : '未知错误'),
+          true
+      );
+    } finally {
+      ui.reloadBtn.disabled = state.downloading;
+    }
+  }
+
+  // ============================================================
+  // UI 状态
+  // ============================================================
+  function setStatus(text, isError) {
+    ui.statusEl.textContent = text;
+    ui.statusEl.classList.toggle('error', !!isError);
+  }
+
+  function setDownloadingUI(downloading) {
+    ui.downloadBtn.disabled = downloading;
+    ui.reloadBtn.disabled = downloading;
+    if (downloading) ui.retryFailedBtn.disabled = true;
+  }
+
+  // ============================================================
+  // 悬浮球拖拽与位置记忆
+  // ============================================================
+  let dragState = null;
+
+  function setBallPosition(left, top) {
+    ui.ball.style.left = left + 'px';
+    ui.ball.style.top = top + 'px';
+  }
+
+  function loadBallPosition() {
+    const raw = lsGet(BALL_POS_KEY, null);
+    let left = null;
+    let top = null;
+
+    if (raw) {
+      try {
+        const pos = JSON.parse(raw);
+        if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+          left = pos.left;
+          top = pos.top;
+        }
+      } catch (e) {}
+    }
+
+    if (left == null || top == null) {
+      left = Math.max(0, window.innerWidth - BALL_SIZE - 12);
+      top = Math.max(0, Math.min(160, window.innerHeight - BALL_SIZE - 12));
+    }
+
+    left = clamp(left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+    top = clamp(top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+    setBallPosition(left, top);
+  }
+
+  function saveBallPosition() {
+    const rect = ui.ball.getBoundingClientRect();
+    const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+    const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+    lsSet(BALL_POS_KEY, JSON.stringify({ left: left, top: top }));
+  }
+
+  function snapBallToEdge() {
+    const rect = ui.ball.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = rect.left;
+    let top = rect.top;
+    const snap = 24;
+
+    if (left < snap) left = 0;
+    else if (left + BALL_SIZE > vw - snap) left = vw - BALL_SIZE;
+
+    if (top < snap) top = 0;
+    else if (top + BALL_SIZE > vh - snap) top = vh - BALL_SIZE;
+
+    left = clamp(left, 0, Math.max(0, vw - BALL_SIZE));
+    top = clamp(top, 0, Math.max(0, vh - BALL_SIZE));
+    setBallPosition(left, top);
+  }
+
+  function onBallPointerDown(e) {
+    if (e.button != null && e.button !== 0) return;
+    const rect = ui.ball.getBoundingClientRect();
+    dragState = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      left: rect.left,
+      top: rect.top,
+      moved: false
+    };
+    try {
+      ui.ball.setPointerCapture(e.pointerId);
+    } catch (err) {}
+    e.preventDefault();
+  }
+
+  function onBallPointerMove(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    const dx = e.clientX - dragState.startX;
+    const dy = e.clientY - dragState.startY;
+
+    if (!dragState.moved && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+      dragState.moved = true;
+    }
+    if (!dragState.moved) return;
+
+    const left = clamp(
+        dragState.left + dx,
+        0,
+        Math.max(0, window.innerWidth - BALL_SIZE)
+    );
+    const top = clamp(
+        dragState.top + dy,
+        0,
+        Math.max(0, window.innerHeight - BALL_SIZE)
+    );
+    setBallPosition(left, top);
+  }
+
+  function onBallPointerUp(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    const moved = dragState.moved;
+    try {
+      ui.ball.releasePointerCapture(e.pointerId);
+    } catch (err) {}
+    dragState = null;
+
+    if (moved) {
+      snapBallToEdge();
+      saveBallPosition();
+    } else {
+      togglePanel();
+    }
+  }
+
+  function onBallPointerCancel(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    try {
+      ui.ball.releasePointerCapture(e.pointerId);
+    } catch (err) {}
+    dragState = null;
+  }
+
+  function togglePanel() {
+    ui.panel.classList.toggle('hidden');
+  }
+
+  function onResize() {
+    const rect = ui.ball.getBoundingClientRect();
+    const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+    const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+    setBallPosition(left, top);
+  }
+
+  function cleanup() {
+    if (state.lastZipUrl) {
+      try {
+        URL.revokeObjectURL(state.lastZipUrl);
+      } catch (e) {}
+      state.lastZipUrl = null;
+    }
+  }
+
+  // ============================================================
+  // 事件
+  // ============================================================
+  function onListClick(e) {
+    const retryBtn = e.target.closest ? e.target.closest('.retry-btn') : null;
+    if (retryBtn) {
+      e.stopPropagation();
+      const idx = Number(retryBtn.dataset.retryIndex);
+      if (!isNaN(idx)) retrySingle(idx);
+      return;
+    }
+
+    const item = e.target.closest ? e.target.closest('.item') : null;
+    if (!item) return;
+
+    const idx = Number(item.dataset.id);
+    if (isNaN(idx)) return;
+
+    const res = state.resources[idx];
+    if (!res) return;
+
+    res.selected = !res.selected;
+    state.selectedCount += res.selected ? 1 : -1;
+    if (state.selectedCount < 0) state.selectedCount = 0;
+
+    item.classList.toggle('selected', res.selected);
+    const check = item.querySelector('.check');
+    if (check) check.textContent = res.selected ? '✓' : '';
+    ui.selectedEl.textContent = '已选：' + state.selectedCount;
+
+    renderDOMElementHighlight(idx);
+  }
+
+  function onPrevPage() {
+    if (state.page > 0) {
+      state.page--;
+      renderList();
+    }
+  }
+
+  function onNextPage() {
+    const totalPages = Math.max(1, Math.ceil(state.resources.length / PAGE_SIZE));
+    if (state.page < totalPages - 1) {
+      state.page++;
+      renderList();
+    }
+  }
+
+  function bindEvents() {
+    ui.ball.addEventListener('pointerdown', onBallPointerDown);
+    window.addEventListener('pointermove', onBallPointerMove);
+    window.addEventListener('pointerup', onBallPointerUp);
+    window.addEventListener('pointercancel', onBallPointerCancel);
+
+    ui.matchBtn.addEventListener('click', positiveMatch);
+    ui.reverseBtn.addEventListener('click', reverseDerive);
+    ui.saveBtn.addEventListener('click', saveRegex);
+    ui.closeBtn.addEventListener('click', togglePanel);
+
+    ui.listWrap.addEventListener('click', onListClick);
+    ui.prevBtn.addEventListener('click', onPrevPage);
+    ui.nextBtn.addEventListener('click', onNextPage);
+
+    ui.reloadBtn.addEventListener('click', reloadResources);
+    ui.downloadBtn.addEventListener('click', downloadSelected);
+    ui.retryFailedBtn.addEventListener('click', retryFailed);
+
+    window.addEventListener('resize', onResize);
+    window.addEventListener('pagehide', cleanup);
+  }
+
+  // ============================================================
+  // 界面模板与样式
+  // ============================================================
+  const HTML_TEMPLATE = `
+    <div class="ball" id="mz-ball" title="漫画图片打包">图</div>
+    <div class="panel hidden" id="mz-panel">
+      <div class="top">
+        <input id="mz-regex" class="regex-input" type="text" spellcheck="false" placeholder="正则表达式，默认 .*" />
+        <div class="btn-row">
+          <button id="mz-match" class="btn" type="button">正向匹配</button>
+          <button id="mz-reverse" class="btn" type="button">反向推导</button>
+          <button id="mz-save" class="btn" type="button">保存配置</button>
+          <button id="mz-close" class="btn" type="button">关闭窗口</button>
+        </div>
+      </div>
+ 
+      <div class="middle">
+        <div class="list-wrap" id="mz-list-wrap">
+          <div class="list" id="mz-list"></div>
+        </div>
+        <div class="pager">
+          <button id="mz-prev" class="btn" type="button">上一页</button>
+          <span id="mz-page-info" class="page-info">0 / 0</span>
+          <button id="mz-next" class="btn" type="button">下一页</button>
+        </div>
+      </div>
+ 
+      <div class="bottom">
+        <div class="btn-grid">
+          <button id="mz-reload" class="btn" type="button">重新加载</button>
+          <button id="mz-download" class="btn" type="button">下载图片</button>                
+          <label class="concurrency-label">并发
+            <select id="mz-concurrency" style="padding: 6px">
+              <option value="1">1</option>
+              <option value="3" selected>3</option>
+              <option value="5">5</option>
+            </select>
+          </label>
+          <button id="mz-retry-failed" class="btn" type="button" disabled>重试失败</button>
+        </div>
+        <div class="stats">
+          <span id="mz-total">总数：0</span>
+          <span id="mz-selected">已选：0</span>
+          <span id="mz-progress">下载进度：等待</span>
+          <span id="mz-fail">失败：0</span>
+          <span id="mz-pack">打包进度：等待</span>
+        </div>
+        <div id="mz-status" class="status">尚未加载资源，请点击重新加载。</div>
+        <div id="mz-download-area" class="download-area"></div>
+      </div>
+    </div>
+  `;
+
+  const CSS_TEXT = `
+    :host { all: initial; }
+    * { box-sizing: border-box; }
+    .wrap {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      color: #222;
+      font: 13px Arial, sans-serif;
+      pointer-events: none;
+    }
+    .ball {
+      position: fixed;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 52px;
+      height: 52px;
+      border: 1px solid #e2e8f0;
+      border-radius: 50%;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18), 0 4px 12px rgba(0, 0, 0, 0.08);
+      background: #fff;
+      color: #222;
+      cursor: pointer;
+      pointer-events: auto;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .panel {
+      position: fixed;
+      z-index: 3;
+      top: 50%;
+      left: 50%;
+      display: flex;
+      flex-direction: column;
+      width: min(460px, calc(100vw - 16px));
+      height: min(600px, calc(100vh - 24px));
+      max-height: calc(100vh - 24px);
+      transform: translate(-50%, -50%);
+      overflow: hidden;     
+      border: 1px solid #e2e8f0;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18), 0 4px 12px rgba(0, 0, 0, 0.08);     
+      background: #fff;
+      pointer-events: auto;
+    }
+    .panel.hidden { display: none !important; }
+    .top, .bottom { flex: 0 0 auto; padding: 8px; }
+    .top { border-bottom: 1px solid #ddd; }
+    .regex-input {
+      width: 100%;
+      min-width: 0;
+      padding: 7px;
+      border: 1px solid #aaa;
+      font: inherit;
+    }
+    .btn-row, .btn-grid, .pager { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .btn-row { margin-top: 6px; }
+    .btn-grid { margin-bottom: 6px; }
+    .btn {
+      padding: 6px 9px;
+      border: 1px solid #999;
+      background: #fff;
+      color: #222;
+      font: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:disabled { opacity: .55; cursor: not-allowed; }
+    .middle { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+    .list-wrap {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+    }
+    .list { min-height: 100%; }
+    .empty { padding: 24px 12px; color: #777; text-align: center; }
+    .item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 8px;
+      border-bottom: 1px solid #eee;
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .item.selected { background: #eee; }
+    .item .check {
+      display: flex;
+      flex: 0 0 16px;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      border: 1px solid #888;
+    }
+    .item.selected .check { background: #ddd; }
+    .item .idx { flex: 0 0 36px; color: #777; text-align: right; }
+    .item .thumbnail {
+      flex: 0 0 44px;
+      width: 44px;
+      height: 56px;
+      object-fit: contain;
+      background: #f5f5f5;
+    }
+    .item .item-details { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
+    .item .url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item .dimensions { color: #777; font-size: 10px; white-space: nowrap; }
+    .item .tag, .item .state { flex: 0 0 auto; font-size: 10px; }
+    .item .tag { max-width: 70px; overflow: hidden; padding: 1px 4px; background: #eee; text-overflow: ellipsis; white-space: nowrap; }
+    .item .state { color: #777; }
+    .item .state.ok { color: #28702b; }
+    .item .state.fail, .status.error { color: #b22; }
+    .item .retry-btn {
+      flex: 0 0 auto;
+      padding: 2px 6px;
+      border: 1px solid #999;
+      background: #fff;
+      cursor: pointer;
+    }
+    .pager { flex: 0 0 auto; justify-content: center; padding: 5px 8px; border-top: 1px solid #ddd; }
+    .page-info { min-width: 60px; color: #666; text-align: center; }
+    .bottom { border-top: 1px solid #ddd; }
+    .concurrency-label { display: inline-flex; align-items: center; gap: 4px; color: #555; font-size: 12px; }
+    .concurrency-label select { padding: 3px 4px; border: 1px solid #aaa; background: #fff; }
+    .stats { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; color: #444; font-size: 12px; }
+    .status { min-height: 18px; margin-top: 6px; color: #333; font-size: 12px; line-height: 1.4; word-break: break-word; }
+    .download-area { min-height: 0; margin-top: 6px; font-size: 12px; }
+    .download-link { display: inline-block; padding: 2px 0; color: #333; text-decoration: underline; word-break: break-all; }
+    @media (max-width: 640px) {
+      .panel {
+        width: calc(100vw - 12px);
+        height: min(72vh, 600px);
+        max-height: calc(100vh - 12px);
+      }
+      .regex-input { font-size: 16px; }
+      .btn { padding: 8px; }
+    }
+  `;
+
+  // ============================================================
+  // 创建界面
+  // ============================================================
+  function createUI() {
+    const host = document.createElement('div');
+    host.id = SCRIPT_ID + '-host';
+    host.style.cssText =
+        'all: initial; position: fixed; left: 0; top: 0; width: 0; height: 0;' +
+        ' z-index: 2147483647; pointer-events: none;';
+
+    (document.body || document.documentElement).appendChild(host);
+
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const style = document.createElement('style');
+    style.textContent = CSS_TEXT;
+    shadow.appendChild(style);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'wrap';
+    wrap.innerHTML = HTML_TEMPLATE;
+    shadow.appendChild(wrap);
+
+    ui.ball = shadow.getElementById('mz-ball');
+    ui.panel = shadow.getElementById('mz-panel');
+    ui.regexInput = shadow.getElementById('mz-regex');
+    ui.matchBtn = shadow.getElementById('mz-match');
+    ui.reverseBtn = shadow.getElementById('mz-reverse');
+    ui.saveBtn = shadow.getElementById('mz-save');
+    ui.closeBtn = shadow.getElementById('mz-close');
+    ui.listWrap = shadow.getElementById('mz-list-wrap');
+    ui.list = shadow.getElementById('mz-list');
+    ui.prevBtn = shadow.getElementById('mz-prev');
+    ui.nextBtn = shadow.getElementById('mz-next');
+    ui.pageInfo = shadow.getElementById('mz-page-info');
+    ui.reloadBtn = shadow.getElementById('mz-reload');
+    ui.downloadBtn = shadow.getElementById('mz-download');
+    ui.concurrencySelect = shadow.getElementById('mz-concurrency');
+    ui.retryFailedBtn = shadow.getElementById('mz-retry-failed');
+    ui.totalEl = shadow.getElementById('mz-total');
+    ui.selectedEl = shadow.getElementById('mz-selected');
+    ui.progressEl = shadow.getElementById('mz-progress');
+    ui.failEl = shadow.getElementById('mz-fail');
+    ui.packEl = shadow.getElementById('mz-pack');
+    ui.statusEl = shadow.getElementById('mz-status');
+    ui.downloadArea = shadow.getElementById('mz-download-area');
+  }
+
+  // ============================================================
+  // 初始化
+  // ============================================================
+  function init() {
+    createUI();
+    bindEvents();
+    initRegex();
+    loadBallPosition();
+
+    renderList();
+    updateStats();
+    setStatus('尚未加载资源，请点击重新加载。');
+
+    // 重要：初始化阶段不扫描 DOM，不建立资源池
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+})();
