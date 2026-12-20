@@ -103,21 +103,47 @@
     });
   }
 
+  /** @typedef {'pending'|'success'|'failed'|null} DownloadStatus 资源的下载状态。 */
+  /** @typedef {{type: string, target: Object, detail: *}} ComponentEvent 组件之间传递的事件对象。 */
+  /** @typedef {{name: string, data: Uint8Array|ArrayBuffer}} ZipEntry 待写入 ZIP 的文件条目。 */
+  /** @typedef {{time: string, stage: string, url: string, type: string, httpStatus: number|null, retryCount: number|null, result: string}} DiagnosticEntry 诊断日志条目。 */
+  /** @typedef {{startTime: Date, endTime: Date, origin: string, poolTotal: number, selectedCount: number, successCount: number, failCount: number, zipImageCount: number, errors: DiagnosticEntry[]}} DownloadLogInfo 下载任务的错误日志统计数据。 */
+
+  /** 单个页面资源的状态模型，负责自身列表视图及来源节点高亮。 */
   class ResourceItem {
+    /** @type {number} 资源在列表中的零基索引。 */
     #index;
+    /** @type {string|undefined} 用于预览和下载的完整 URL。 */
     #originalUrl;
+    /** @type {string|undefined} 用于匹配与去重的规范化 URL。 */
     #normalizedUrl;
+    /** @type {string|undefined} URL 的路径部分。 */
     #pathname;
+    /** @type {string|undefined} 图片文件扩展名，不含点；URL 无效时未定义。 */
     #ext;
+    /** @type {string} 资源的采集来源类型。 */
     #sourceType;
+    /** @type {number|null} 预览图的自然宽度。 */
     #width;
+    /** @type {number|null} 预览图的自然高度。 */
     #height;
+    /** @type {boolean} 预览图是否加载失败。 */
     #thumbnailFailed;
+    /** @type {boolean} 资源是否已选中。 */
     #selected;
+    /** @type {DownloadStatus} 当前下载状态。 */
     #downloadStatus;
+    /** @type {string} 映射来源 DOM 节点的唯一标识。 */
     #id;
+    /** @type {HTMLElement|null} 当前资源项对应的列表 DOM 节点。 */
     #element = null;
 
+    /**
+     * 创建资源模型并解析候选 URL。
+     * @param {string} rawUrl 页面中发现的候选地址。
+     * @param {string} sourceType 资源的采集来源类型。
+     * @param {number} index 资源在列表中的零基索引。
+     */
     constructor(rawUrl, sourceType, index) {
       this.#index = index;
       this.#sourceType = sourceType || 'unknown';
@@ -154,40 +180,60 @@
       this.#ext = SUPPORTED_EXTS.has(detectedExt) ? detectedExt : '';
     }
 
+    /** @returns {string|undefined} 完整资源 URL。 */
     get originalUrl() {
       return this.#originalUrl;
     }
 
+    /** @returns {string|undefined} 去除 query/hash 后的规范化 URL。 */
     get normalizedUrl() {
       return this.#normalizedUrl;
     }
 
+    /** @returns {string|undefined} 当前识别到的文件扩展名。 */
     get extension() {
       return this.#ext;
     }
 
+    /** @returns {boolean} 资源当前是否选中。 */
     get selected() {
       return this.#selected;
     }
 
+    /** @returns {DownloadStatus} 当前下载状态。 */
     get downloadStatus() {
       return this.#downloadStatus;
     }
 
+    /** @returns {string} 用于定位来源 DOM 节点的唯一 ID。 */
     get id() {
       return this.#id;
     }
 
+    /**
+     * 设置已从响应头或图片数据中识别出的扩展名。
+     * @param {string} extension 不含点的扩展名。
+     * @returns {void}
+     */
     setDetectedExtension(extension) {
       if (SUPPORTED_EXTS.has(extension)) this.#ext = extension;
     }
 
+    /** 更新预览尺寸并同步列表视图。
+     * @param {number} width 图片宽度。
+     * @param {number} height 图片高度。
+     * @returns {void}
+     */
     #setDimensions(width, height) {
       this.#width = width;
       this.#height = height;
       this.#updateDimensionsView();
     }
 
+    /** 更新预览失败状态并刷新尺寸提示。
+     * @param {boolean} failed 预览是否失败。
+     * @returns {void}
+     */
     #setThumbnailFailed(failed) {
       this.#thumbnailFailed = Boolean(failed);
       if (this.#element) {
@@ -197,21 +243,35 @@
       this.#updateDimensionsView();
     }
 
+    /** 设置选中状态并同步列表及来源 DOM 高亮。
+     * @param {boolean} selected 是否选中。
+     * @returns {void}
+     */
     setSelected(selected) {
       this.#selected = Boolean(selected);
       this.#updateSelectionView();
       this.#renderDOMHighlight();
     }
 
+    /** 切换选中状态。
+     * @returns {void}
+     */
     toggleSelected() {
       this.setSelected(!this.#selected);
     }
 
+    /** 更新下载状态并刷新列表视图。
+     * @param {DownloadStatus} status 新的下载状态。
+     * @returns {void}
+     */
     setDownloadStatus(status) {
       this.#downloadStatus = status;
       this.#updateDownloadStatus();
     }
 
+    /** 创建资源项 DOM，并绑定预览图事件。
+     * @returns {HTMLElement} 资源项根节点。
+     */
     createElement() {
       const container = document.createElement('div');
       container.innerHTML = `
@@ -247,6 +307,9 @@
       return item;
     }
 
+    /** 同步下载状态文本及失败重试按钮。
+     * @returns {void}
+     */
     #updateDownloadStatus() {
       if (!this.#element) return;
 
@@ -265,6 +328,10 @@
       }
     }
 
+    /** 转义插入 HTML 模板的动态文本。
+     * @param {*} value 待转义内容。
+     * @returns {string} HTML 安全文本。
+     */
     #escapeHtml(value) {
       return String(value).replace(/[&<>"']/g, (character) => ({
         '&': '&amp;',
@@ -275,18 +342,27 @@
       })[character]);
     }
 
+    /** 获取列表中显示的尺寸或预览状态文本。
+     * @returns {string} 尺寸描述。
+     */
     #getDimensionsText() {
       return this.#width && this.#height
           ? this.#width + ' × ' + this.#height + ' px'
           : (this.#thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
     }
 
+    /** 将当前尺寸状态同步到资源项 DOM。
+     * @returns {void}
+     */
     #updateDimensionsView() {
       if (!this.#element) return;
       const dimensions = this.#element.querySelector('.dimensions');
       if (dimensions) dimensions.textContent = this.#getDimensionsText();
     }
 
+    /** 将当前选中状态同步到资源项 DOM。
+     * @returns {void}
+     */
     #updateSelectionView() {
       if (!this.#element) return;
       this.#element.classList.toggle('selected', this.#selected);
@@ -294,6 +370,10 @@
       if (check) check.textContent = this.#selected ? '✓' : '';
     }
 
+    /** 渲染下载状态标签。
+     * @param {HTMLElement} stateEl 状态标签节点。
+     * @returns {void}
+     */
     #renderDownloadStatus(stateEl) {
       stateEl.className = 'state';
       stateEl.textContent = '';
@@ -309,8 +389,12 @@
       }
     }
 
+    /** 根据选择状态高亮或还原来源 DOM 节点。
+     * @returns {void}
+     */
     #renderDOMHighlight() {
       if (!this.#id) return;
+      /** @type {HTMLElement|SVGElement|null} */
       const element = document.querySelector('[data-xh-id="' + this.#id + '"]');
       if (!element) return;
       const isSelected = this.#selected;
@@ -323,6 +407,11 @@
       }
     }
 
+    /** 设置来源元素样式并保存其原始值。
+     * @param {HTMLElement|SVGElement} element 来源 DOM 节点。
+     * @param {Record<string, string>} styles 要应用的行内样式。
+     * @returns {void}
+     */
     #setStyle(element, styles) {
       if (!element || !styles) return;
 
@@ -334,6 +423,11 @@
       element.setAttribute('data-xh-backup', JSON.stringify(backup));
     }
 
+    /** 还原来源元素的样式并清除临时备份。
+     * @param {HTMLElement|SVGElement} element 来源 DOM 节点。
+     * @param {string[]} keys 要还原的样式属性名。
+     * @returns {void}
+     */
     #restoreStyle(element, keys) {
       if (!element || !keys || !Array.isArray(keys)) return;
 
@@ -346,37 +440,64 @@
     }
   }
 
+  /** 管理当前页面的资源集合，并提供批量选择和状态查询。 */
   class ResourceCollection {
+    /** @type {ResourceItem[]} 当前管理的资源模型列表。 */
     #items = [];
 
+    /** 替换集合中的全部资源。
+     * @param {ResourceItem[]} items 新资源列表。
+     * @returns {void}
+     */
     replaceAll(items) {
       this.#items = Array.isArray(items) ? items : [];
     }
 
+    /** 清除所有资源的选择状态。
+     * @returns {void}
+     */
     clearSelection() {
       this.#items.forEach((resource) => resource.setSelected(false));
     }
 
+    /** 获取资源列表的浅拷贝，避免外部直接改动集合。
+     * @returns {ResourceItem[]} 资源列表副本。
+     */
     getAll() {
       return this.#items.slice();
     }
 
+    /** 按零基索引读取资源。
+     * @param {number} index 资源索引。
+     * @returns {ResourceItem|null} 对应资源；索引无效时返回 null。
+     */
     getAt(index) {
       return this.#items[index] || null;
     }
 
+    /** @returns {number} 集合中的资源数量。 */
     get count() {
       return this.#items.length;
     }
 
+    /** 获取所有已选资源。
+     * @returns {ResourceItem[]} 已选资源列表。
+     */
     getSelected() {
       return this.#items.filter((resource) => resource.selected);
     }
 
+    /** 获取所有下载失败的资源。
+     * @returns {ResourceItem[]} 失败资源列表。
+     */
     getFailed() {
       return this.#items.filter((resource) => resource.downloadStatus === 'failed');
     }
 
+    /** 根据正则匹配规范化 URL 并更新每项选择状态。
+     * @param {RegExp} regex 用于完整匹配 URL 的正则表达式。
+     * @returns {number} 匹配并选中的资源数量。
+     */
     selectMatching(regex) {
       let matched = 0;
       this.#items.forEach((resource) => {
@@ -387,6 +508,10 @@
       return matched;
     }
 
+    /** 切换指定索引资源的选中状态。
+     * @param {number} index 资源索引。
+     * @returns {boolean} 找到资源并完成切换时为 true。
+     */
     toggleSelectionAt(index) {
       const resource = this.getAt(index);
       if (!resource) return false;
@@ -398,7 +523,9 @@
   // ============================================================
   // 页面资源扫描
   // ============================================================
+  /** 扫描当前文档并将有效、去重后的候选地址转换为资源模型。 */
   class PageResourceScanner {
+    /** @type {string[]} 可能存储懒加载图片地址的属性名。 */
     #lazyAttributes = [
       'data-src',
       'data-original',
@@ -413,6 +540,10 @@
       'data-srcset',
       'data-lazy-srcset'
     ];
+    /** 从 CSS 文本中提取 url(...) 地址。
+     * @param {string} cssText CSS 声明文本。
+     * @returns {string[]} 提取出的 URL 列表。
+     */
     #extractCssUrls(cssText) {
       const out = [];
       if (!cssText) return out;
@@ -425,6 +556,10 @@
       return out;
     }
 
+    /** 解析 srcset 文本并返回其中的 URL。
+     * @param {string} srcset srcset 属性值。
+     * @returns {string[]} 提取出的候选 URL。
+     */
     #parseSrcset(srcset) {
       const out = [];
       if (!srcset) return out;
@@ -438,6 +573,14 @@
       return out;
     }
 
+    /** 验证候选地址、去重并将资源及来源 DOM 映射加入扫描结果。
+     * @param {string} rawUrl 原始候选地址。
+     * @param {string} sourceType 资源的采集来源类型。
+     * @param {ResourceItem[]} resources 当前扫描结果列表。
+     * @param {Map<string, ResourceItem>} map 按规范化 URL 去重的索引。
+     * @param {Element|null} element 发现该地址的 DOM 元素。
+     * @returns {void}
+     */
     #addCandidate(rawUrl, sourceType, resources, map, element) {
       const resource = new ResourceItem(rawUrl, sourceType, resources.length);
       const normalizedUrl = resource.normalizedUrl;
@@ -448,6 +591,9 @@
       resources.push(resource);
     }
 
+    /** 扫描当前文档中的图片、背景图及常见懒加载属性。
+     * @returns {Promise<ResourceItem[]>} 去重后的资源列表。
+     */
     async scan() {
       const map = new Map();
       const resources = [];
@@ -539,7 +685,12 @@
   // ============================================================
   // 反向推导正则
   // ============================================================
+  /** 根据一组 URL 的共同特征推导匹配正则。 */
   class RegexDeriver {
+    /** 转义字符串中的正则元字符。
+     * @param {string} str 待转义文本。
+     * @returns {string} 可按字面值匹配的正则片段。
+     */
     #escapeRegExp(str) {
       return String(str).replace(/[.*+?^${}()|[\]\\]/g, (ch) => {
         if (ch === '|') return '\\x7c';
@@ -547,6 +698,10 @@
       });
     }
 
+    /** 识别 URL 路径片段中的常见日期格式。
+     * @param {string[]} middles 待比较的片段中间部分。
+     * @returns {string|null} 日期正则片段；无法识别时返回 null。
+     */
     #detectDatePattern(middles) {
       const nonEmpty = middles.filter((m) => m !== '');
       if (!nonEmpty.length) return null;
@@ -571,6 +726,10 @@
       return null;
     }
 
+    /** 为一组不同路径片段推导安全的正则表达式。
+     * @param {string[]} vals 同一 URL 路径位置上的片段值。
+     * @returns {string} 对这些片段进行匹配的正则部分。
+     */
     #deriveSegmentPattern(vals) {
       // 避免任何情况下生成 "|"
       if (vals.some((v) => v.indexOf('|') !== -1)) {
@@ -627,6 +786,10 @@
       return result;
     }
 
+    /** 根据一组 URL 推导可匹配它们的正则表达式。
+     * @param {string[]} urls 已选资源的规范化 URL。
+     * @returns {string} 推导出的正则表达式文本。
+     */
     derive(urls) {
       const arrays = urls.map((u) => u.split('/'));
       const minLen = Math.min.apply(null, arrays.map((a) => a.length));
@@ -692,9 +855,13 @@
   // ============================================================
   // CRC32 / DOS 时间 / ZIP32
   // ============================================================
+  /** 使用 ZIP32 Store 格式和 CRC32 将文件条目组装为 Blob。 */
   class ZipCompressor {
+    /** @type {number} ZIP32 可表示的最大无符号值。 */
     #zip32Max = 0xFFFFFFFF;
+    /** @type {number} ZIP32 支持的最大文件条目数。 */
     #maxEntries = 65535;
+    /** @type {Uint32Array} 用于 CRC32 计算的查找表。 */
     #crcTable = (() => {
       const table = new Uint32Array(256);
       for (let n = 0; n < 256; n++) {
@@ -708,12 +875,21 @@
       return table;
     })();
 
+    /** 创建带有指定名称的 ZIP 错误。
+     * @param {string} name 错误名称。
+     * @param {string} message 错误说明。
+     * @returns {Error} 配置好的错误对象。
+     */
     #createError(name, message) {
       const error = new Error(message);
       error.name = name;
       return error;
     }
 
+    /** 计算文件数据的 CRC32 校验值。
+     * @param {Uint8Array} data 文件字节数据。
+     * @returns {number} 无符号 CRC32 值。
+     */
     #crc32(data) {
       let crc = 0xFFFFFFFF;
       for (let i = 0; i < data.length; i++) {
@@ -722,6 +898,10 @@
       return (crc ^ 0xFFFFFFFF) >>> 0;
     }
 
+    /** 将日期转换为 ZIP 使用的 DOS 日期和时间字段。
+     * @param {Date} date 待编码日期。
+     * @returns {{time: number, date: number}} ZIP DOS 时间与日期值。
+     */
     #getDosDateTime(date) {
       const year = Math.max(1980, Math.min(2107, date.getFullYear()));
       const month = date.getMonth() + 1;
@@ -735,6 +915,13 @@
       return { time: time, date: dateVal };
     }
 
+    /** 创建单个文件的 ZIP 本地文件头及中央目录元数据。
+     * @param {ZipEntry} entry 文件名与文件数据。
+     * @param {number} offset 本地文件头在 ZIP 中的偏移量。
+     * @param {{time: number, date: number}} dos DOS 时间与日期字段。
+     * @param {TextEncoder} encoder UTF-8 文件名编码器。
+     * @returns {{header: Uint8Array, data: Uint8Array, nextOffset: number, centralEntry: {nameBytes: Uint8Array, crc: number, size: number, offset: number, time: number, date: number}}} 本地文件内容及后续索引信息。
+     */
     #createLocalFile(entry, offset, dos, encoder) {
       const nameBytes = encoder.encode(entry.name);
       if (nameBytes.length > 0xFFFF) {
@@ -790,6 +977,13 @@
       };
     }
 
+    /** 顺序构建 ZIP 本地文件区，并逐项报告进度。
+     * @param {ZipEntry[]} entries ZIP 文件条目。
+     * @param {TextEncoder} encoder UTF-8 文件名编码器。
+     * @param {{time: number, date: number}} dos DOS 时间与日期字段。
+     * @param {(percent: number) => void} [onProgress] 可选的进度回调。
+     * @returns {Promise<{chunks: Uint8Array[], central: Array<{nameBytes: Uint8Array, crc: number, size: number, offset: number, time: number, date: number}>, offset: number}>} 本地文件区数据与目录元信息。
+     */
     async #buildLocalFiles(entries, encoder, dos, onProgress) {
       const chunks = [];
       const central = [];
@@ -812,6 +1006,10 @@
       return { chunks: chunks, central: central, offset: offset };
     }
 
+    /** 为一个文件条目生成 ZIP 中央目录头。
+     * @param {{nameBytes: Uint8Array, crc: number, size: number, offset: number, time: number, date: number}} entry 中央目录条目。
+     * @returns {Uint8Array} 中央目录头字节数据。
+     */
     #createCentralDirectoryHeader(entry) {
       const header = new Uint8Array(46 + entry.nameBytes.length);
       const dv = new DataView(header.buffer);
@@ -836,6 +1034,12 @@
       return header;
     }
 
+    /** 生成中央目录并追加到 ZIP 数据块。
+     * @param {Array<{nameBytes: Uint8Array, crc: number, size: number, offset: number, time: number, date: number}>} central 中央目录条目列表。
+     * @param {Uint8Array[]} chunks ZIP 输出数据块。
+     * @param {number} offset 中央目录起始偏移量。
+     * @returns {{cdStart: number, cdSize: number, offset: number}} 中央目录边界及 ZIP 新偏移量。
+     */
     #buildCentralDirectory(central, chunks, offset) {
       const cdStart = offset;
       for (let i = 0; i < central.length; i++) {
@@ -859,6 +1063,13 @@
       return { cdStart: cdStart, cdSize: cdSize, offset: offset };
     }
 
+    /** 生成 ZIP 文件末尾的中央目录结束记录。
+     * @param {number} entryCount 文件条目数量。
+     * @param {number} offset 结束记录在 ZIP 中的偏移量。
+     * @param {number} cdStart 中央目录起始偏移量。
+     * @param {number} cdSize 中央目录字节数。
+     * @returns {Uint8Array} 结束记录字节数据。
+     */
     #createEndOfCentralDirectory(entryCount, offset, cdStart, cdSize) {
       const eocdSize = 22;
       if (offset + eocdSize >= this.#zip32Max) {
@@ -878,10 +1089,10 @@
       return eocd;
     }
 
-    /**
-     * 生成 ZIP32（Store，不压缩）。
-     * entries: [{ name: string, data: Uint8Array }]
-     * 返回 Blob。
+    /** 生成 ZIP32（Store，不压缩）格式的文件 Blob。
+     * @param {ZipEntry[]} entries 要打包的文件条目。
+     * @param {(percent: number) => void} [onProgress] 可选的打包进度回调。
+     * @returns {Promise<Blob>} 完整 ZIP 文件。
      */
     async build(entries, onProgress) {
       const encoder = new TextEncoder();
@@ -908,11 +1119,20 @@
   // ============================================================
   // 下载
   // ============================================================
+  /** 并发下载资源、识别图片格式并汇总任务结果。 */
   class ImageDownloader {
+    /** 等待指定时长后继续异步任务。
+     * @param {number} ms 等待毫秒数。
+     * @returns {Promise<void>} 等待完成的 Promise。
+     */
     #sleep(ms) {
       return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
+    /** 根据 HTTP Content-Type 获取已支持的图片扩展名。
+     * @param {string|null} contentType 响应 Content-Type。
+     * @returns {string} 识别到的扩展名；不支持时为空字符串。
+     */
     #getExtensionFromContentType(contentType) {
       const type = String(contentType || '').split(';')[0].trim().toLowerCase();
       const extensions = {
@@ -929,6 +1149,10 @@
       return extensions[type] || '';
     }
 
+    /** 根据图片文件头签名识别格式。
+     * @param {Uint8Array} bytes 图片响应数据。
+     * @returns {string} 识别到的扩展名；无法识别时为空字符串。
+     */
     #getExtensionFromImageData(bytes) {
       if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'jpg';
       if (
@@ -953,6 +1177,11 @@
       return '';
     }
 
+    /** 下载单个资源，按配置重试并记录失败原因。
+     * @param {ResourceItem} resource 待下载资源。
+     * @param {DiagnosticEntry[]} taskErrors 本次任务共享的错误记录。
+     * @returns {Promise<{ok: boolean, buffer?: ArrayBuffer, errorType?: string, httpStatus?: number|null, attempts?: number}>} 下载结果。
+     */
     async #downloadWithRetry(resource, taskErrors) {
       const maxAttempts = MAX_RETRIES + 1;
 
@@ -1036,6 +1265,12 @@
       return { ok: false, errorType: '未知错误', attempts: maxAttempts };
     }
 
+    /** 以指定并发数执行异步工作函数。
+     * @param {ResourceItem[]} items 待处理资源。
+     * @param {number} limit 最大并发数。
+     * @param {(resource: ResourceItem, index: number) => Promise<void>|void} worker 单项处理函数。
+     * @returns {Promise<void>} 所有工作项完成后的 Promise。
+     */
     async #runPool(items, limit, worker) {
       let next = 0;
       const count = Math.min(Math.max(1, limit), items.length);
@@ -1054,6 +1289,12 @@
       await Promise.all(workers);
     }
 
+    /** 并发下载资源并汇总结果和错误。
+     * @param {ResourceItem[]} resources 待下载资源列表。
+     * @param {number} concurrency 最大并发数。
+     * @param {(progress: {resource: ResourceItem, result: {ok: boolean, buffer?: ArrayBuffer, errorType?: string, httpStatus?: number|null, attempts?: number}, done: number, total: number, successCount: number, failCount: number}) => void} [onProgress] 每项完成时的进度回调。
+     * @returns {Promise<{results: Array<{ok: boolean, buffer?: ArrayBuffer, errorType?: string, httpStatus?: number|null, attempts?: number}>, errors: DiagnosticEntry[], successCount: number, failCount: number}>} 下载结果及统计信息。
+     */
     async download(resources, concurrency, onProgress) {
       const taskErrors = state.diagnostics.slice();
       const results = new Array(resources.length);
@@ -1092,11 +1333,18 @@
   // ============================================================
   // 悬浮球拖拽与位置记忆
   // ============================================================
+  /** 管理可拖动悬浮球的位置、持久化及交互事件。 */
   class FloatingBall {
+    /** @type {HTMLElement} 悬浮球根节点。 */
     #element;
+    /** @type {{pointerId: number, startX: number, startY: number, left: number, top: number, moved: boolean}|null} 当前指针拖拽状态。 */
     #dragState = null;
+    /** @type {Map<string, Set<function(ComponentEvent): void>>} 按事件名保存的监听器集合。 */
     #listeners = new Map();
 
+    /** 创建悬浮球 DOM 节点。
+     * @returns {HTMLElement} 悬浮球根节点。
+     */
     #createElement() {
       const element = document.createElement('div');
       element.className = 'ball';
@@ -1106,6 +1354,7 @@
       return element;
     }
 
+    /** 创建悬浮球并注册拖动、窗口事件。 */
     constructor() {
       this.#element = this.#createElement();
 
@@ -1117,10 +1366,16 @@
       this.#loadPosition();
     }
 
+    /** @returns {HTMLElement} 悬浮球根节点。 */
     get element() {
       return this.#element;
     }
 
+    /** 订阅悬浮球事件。
+     * @param {string} eventName 事件名称。
+     * @param {function(ComponentEvent): void} listener 事件监听函数。
+     * @returns {this} 当前实例，支持链式调用。
+     */
     on(eventName, listener) {
       if (typeof listener !== 'function') {
         throw new TypeError('事件监听器必须是函数');
@@ -1130,11 +1385,22 @@
       return this;
     }
 
+    /** 将数值限制在给定边界内。
+     * @param {number} value 待限制数值。
+     * @param {number} min 下界。
+     * @param {number} max 上界。
+     * @returns {number} 限制后的数值。
+     */
     #clamp(value, min, max) {
       if (max < min) max = min;
       return Math.min(max, Math.max(min, value));
     }
 
+    /** 向已订阅的监听器分发事件。
+     * @param {string} eventName 事件名称。
+     * @param {*} detail 事件携带的数据。
+     * @returns {void}
+     */
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
@@ -1142,11 +1408,19 @@
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
+    /** 更新悬浮球的视口位置。
+     * @param {number} left 距视口左侧的像素值。
+     * @param {number} top 距视口顶部的像素值。
+     * @returns {void}
+     */
     #setPosition(left, top) {
       this.#element.style.left = left + 'px';
       this.#element.style.top = top + 'px';
     }
 
+    /** 从本地存储读取并修正悬浮球位置。
+     * @returns {void}
+     */
     #loadPosition() {
       const raw = lsGet(BALL_POS_KEY, null);
       let left = null;
@@ -1172,6 +1446,9 @@
       this.#setPosition(left, top);
     }
 
+    /** 将当前悬浮球位置保存到本地存储。
+     * @returns {void}
+     */
     #savePosition() {
       const rect = this.#element.getBoundingClientRect();
       const left = this.#clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
@@ -1179,6 +1456,9 @@
       lsSet(BALL_POS_KEY, JSON.stringify({ left: left, top: top }));
     }
 
+    /** 将悬浮球吸附到视口边缘并限制在可视区域内。
+     * @returns {void}
+     */
     #snapToEdge() {
       const rect = this.#element.getBoundingClientRect();
       const vw = window.innerWidth;
@@ -1198,6 +1478,10 @@
       this.#setPosition(left, top);
     }
 
+    /** 记录拖拽起点并捕获活动指针。
+     * @param {PointerEvent} e 指针按下事件。
+     * @returns {void}
+     */
     #onPointerDown(e) {
       if (e.button != null && e.button !== 0) return;
       const rect = this.#element.getBoundingClientRect();
@@ -1215,6 +1499,10 @@
       e.preventDefault();
     }
 
+    /** 根据指针移动更新悬浮球位置。
+     * @param {PointerEvent} e 指针移动事件。
+     * @returns {void}
+     */
     #onPointerMove(e) {
       const dragState = this.#dragState;
       if (!dragState || e.pointerId !== dragState.pointerId) return;
@@ -1239,6 +1527,10 @@
       this.#setPosition(left, top);
     }
 
+    /** 结束拖拽，保存位置或触发点击事件。
+     * @param {PointerEvent} e 指针抬起事件。
+     * @returns {void}
+     */
     #onPointerUp(e) {
       const dragState = this.#dragState;
       if (!dragState || e.pointerId !== dragState.pointerId) return;
@@ -1257,6 +1549,10 @@
       }
     }
 
+    /** 处理被取消的指针操作并清除拖拽状态。
+     * @param {PointerEvent} e 指针取消事件。
+     * @returns {void}
+     */
     #onPointerCancel(e) {
       if (!this.#dragState || e.pointerId !== this.#dragState.pointerId) return;
       try {
@@ -1265,6 +1561,9 @@
       this.#dragState = null;
     }
 
+    /** 视口尺寸变化时将悬浮球限制在可见范围。
+     * @returns {void}
+     */
     #onResize() {
       const rect = this.#element.getBoundingClientRect();
       const left = this.#clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
@@ -1276,10 +1575,14 @@
   // ============================================================
   // 界面模板与样式
   // ============================================================
+  /** 展示资源统计、下载进度、打包进度和状态消息。 */
   class MainPanelStatus {
+    /** @type {HTMLElement} 状态栏根节点。 */
     #element;
+    /** @type {{total: HTMLElement, selected: HTMLElement, progress: HTMLElement, failures: HTMLElement, pack: HTMLElement, message: HTMLElement}} 状态栏各数据项的 DOM 引用。 */
     #refs;
 
+    /** 创建状态栏并缓存其展示节点。 */
     constructor() {
       this.#element = this.#createElement();
       this.#refs = {
@@ -1292,25 +1595,47 @@
       };
     }
 
+    /** @returns {HTMLElement} 状态栏根节点。 */
     get element() {
       return this.#element;
     }
 
+    /** 更新状态提示文字和错误样式。
+     * @param {string} text 要展示的状态文字。
+     * @param {boolean} [isError=false] 是否显示为错误。
+     * @returns {void}
+     */
     setStatus(text, isError) {
       this.#refs.message.textContent = text;
       this.#refs.message.classList.toggle('error', !!isError);
     }
 
+    /** 更新资源总数、选中数和失败数。
+     * @param {number} total 资源总数。
+     * @param {number} selected 已选资源数。
+     * @param {number} failures 下载失败数。
+     * @returns {void}
+     */
     setResourceStats(total, selected, failures) {
       this.#refs.total.textContent = '总数：' + total;
       this.#refs.selected.textContent = '已选：' + selected;
       this.#refs.failures.textContent = '失败：' + failures;
     }
 
+    /** 更新下载进度文字。
+     * @param {number} done 已完成数量。
+     * @param {number} total 本次任务总数。
+     * @returns {void}
+     */
     setDownloadProgress(done, total) {
       this.#refs.progress.textContent = '下载进度：已下载 ' + done + '/' + total;
     }
 
+    /** 更新 ZIP 打包进度状态。
+     * @param {'waiting'|'packing'|'complete'|'failed'} status 打包阶段。
+     * @param {number} [percent] 打包百分比，仅打包中使用。
+     * @returns {void}
+     */
     setPackProgress(status, percent) {
       let text = '打包进度：等待';
       if (status === 'packing') {
@@ -1323,6 +1648,9 @@
       this.#refs.pack.textContent = text;
     }
 
+    /** 创建状态栏 DOM 结构。
+     * @returns {HTMLElement} 状态栏根节点。
+     */
     #createElement() {
       const container = document.createElement('div');
       container.className = 'panel-status';
@@ -1340,11 +1668,18 @@
     }
   }
 
+  /** 管理面板底部下载操作、并发设置和 ZIP 下载链接。 */
   class MainPanelFooter {
+    /** @type {HTMLElement} 页脚根节点。 */
     #element;
+    /** @type {{concurrencySelect: HTMLSelectElement, reloadButton: HTMLButtonElement, downloadButton: HTMLButtonElement, retryFailedButton: HTMLButtonElement, downloadArea: HTMLElement}} 页脚控件的 DOM 引用。 */
     #refs;
+    /** @type {Map<string, Set<function(ComponentEvent): void>>} 按事件名保存的监听器集合。 */
     #listeners = new Map();
 
+    /** 创建页脚控件并把状态栏放入页脚布局。
+     * @param {HTMLElement} statusElement 状态栏根节点。
+     */
     constructor(statusElement) {
       this.#element = this.#createElement();
       this.#refs = {
@@ -1358,25 +1693,42 @@
       this.#element.addEventListener('click', this.#onClick.bind(this));
     }
 
+    /** @returns {HTMLElement} 页脚根节点。 */
     get element() {
       return this.#element;
     }
 
+    /** 读取并限制下载并发数。
+     * @returns {number} 1 到 5 之间的并发数。
+     */
     getConcurrency() {
       let concurrency = parseInt(this.#refs.concurrencySelect.value, 10);
       if (isNaN(concurrency)) concurrency = 3;
       return Math.min(5, Math.max(1, concurrency));
     }
 
+    /** 更新下载中相关按钮的可用状态。
+     * @param {boolean} downloading 是否正在下载。
+     * @returns {void}
+     */
     setDownloading(downloading) {
       this.#refs.downloadButton.disabled = downloading;
       this.setReloadDisabled(downloading);
     }
 
+    /** 设置重新加载按钮的禁用状态。
+     * @param {boolean} disabled 是否禁用。
+     * @returns {void}
+     */
     setReloadDisabled(disabled) {
       this.#refs.reloadButton.disabled = disabled;
     }
 
+    /** 更新失败重试按钮的文字和可用状态。
+     * @param {number} count 失败资源数量。
+     * @param {boolean} downloading 是否正在下载。
+     * @returns {void}
+     */
     setFailedCount(count, downloading) {
       this.#refs.retryFailedButton.disabled = downloading || count === 0;
       this.#refs.retryFailedButton.textContent = count > 0
@@ -1384,6 +1736,11 @@
           : '重试失败';
     }
 
+    /** 展示 ZIP 下载链接并尝试自动触发下载。
+     * @param {string} url ZIP Blob 对象 URL。
+     * @param {string} name 下载文件名。
+     * @returns {void}
+     */
     renderDownloadLink(url, name) {
       this.#refs.downloadArea.innerHTML = '';
 
@@ -1399,6 +1756,11 @@
       } catch (e) {}
     }
 
+    /** 订阅页脚按钮事件。
+     * @param {string} eventName 事件名称。
+     * @param {function(ComponentEvent): void} listener 事件监听函数。
+     * @returns {this} 当前实例，支持链式调用。
+     */
     on(eventName, listener) {
       if (typeof listener !== 'function') {
         throw new TypeError('事件监听器必须是函数');
@@ -1408,6 +1770,9 @@
       return this;
     }
 
+    /** 创建页脚按钮与下载链接区域。
+     * @returns {HTMLElement} 页脚根节点。
+     */
     #createElement() {
       const container = document.createElement('div');
       container.innerHTML = `
@@ -1430,6 +1795,10 @@
       return container.firstElementChild;
     }
 
+    /** 向对应监听器分发不带载荷的页脚事件。
+     * @param {string} eventName 事件名称。
+     * @returns {void}
+     */
     #emit(eventName) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
@@ -1437,6 +1806,10 @@
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
+    /** 将页脚按钮点击转换为语义化事件。
+     * @param {MouseEvent} event DOM 点击事件。
+     * @returns {void}
+     */
     #onClick(event) {
       const button = event.target.closest && event.target.closest('button');
       if (!button || !this.#element.contains(button)) return;
@@ -1447,11 +1820,16 @@
     }
   }
 
+  /** 管理正则输入和面板顶部操作，并向外分发用户意图。 */
   class MainPanelHeader {
+    /** @type {HTMLElement} 页头根节点。 */
     #element;
+    /** @type {HTMLInputElement} 正则输入框。 */
     #regexInput;
+    /** @type {Map<string, Set<function(ComponentEvent): void>>} 按事件名保存的监听器集合。 */
     #listeners = new Map();
 
+    /** 创建页头控件并加载当前站点保存的正则配置。 */
     constructor() {
       this.#element = this.#createElement();
       this.#regexInput = this.#element.querySelector('#mz-regex');
@@ -1461,18 +1839,31 @@
       this.setRegex(savedRegex != null ? savedRegex : '.*');
     }
 
+    /** @returns {HTMLElement} 页头根节点。 */
     get element() {
       return this.#element;
     }
 
+    /** 读取正则输入框内容。
+     * @returns {string} 当前输入的正则表达式。
+     */
     getRegex() {
       return this.#regexInput.value;
     }
 
+    /** 设置正则输入框内容。
+     * @param {string} value 要设置的正则表达式文本。
+     * @returns {void}
+     */
     setRegex(value) {
       this.#regexInput.value = String(value == null ? '' : value);
     }
 
+    /** 订阅页头操作事件。
+     * @param {string} eventName 事件名称。
+     * @param {function(ComponentEvent): void} listener 事件监听函数。
+     * @returns {this} 当前实例，支持链式调用。
+     */
     on(eventName, listener) {
       if (typeof listener !== 'function') {
         throw new TypeError('事件监听器必须是函数');
@@ -1482,6 +1873,9 @@
       return this;
     }
 
+    /** 创建正则输入框和操作按钮。
+     * @returns {HTMLElement} 页头根节点。
+     */
     #createElement() {
       const container = document.createElement('div');
       container.innerHTML = `
@@ -1498,6 +1892,11 @@
       return container.firstElementChild;
     }
 
+    /** 向对应监听器分发页头事件。
+     * @param {string} eventName 事件名称。
+     * @param {*} detail 事件携带的数据。
+     * @returns {void}
+     */
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
@@ -1505,6 +1904,10 @@
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
+    /** 将页头按钮点击转换为语义化事件。
+     * @param {MouseEvent} event DOM 点击事件。
+     * @returns {void}
+     */
     #onClick(event) {
       const button = event.target.closest && event.target.closest('button');
       if (!button || !this.#element.contains(button)) return;
@@ -1517,21 +1920,31 @@
     }
   }
 
+  /** 根据资源模型渲染列表，并将资源点击转换为选择事件。 */
   class ResourceList {
+    /** @type {HTMLElement} 资源列表组件根节点。 */
     #element;
+    /** @type {HTMLElement} 实际承载资源项的列表节点。 */
     #list;
+    /** @type {Map<string, Set<function(ComponentEvent): void>>} 按事件名保存的监听器集合。 */
     #listeners = new Map();
 
+    /** 创建列表视图并绑定资源项点击事件。 */
     constructor() {
       this.#element = this.#createElement();
       this.#list = this.#element.querySelector('.list');
       this.#element.addEventListener('click', this.#onClick.bind(this));
     }
 
+    /** @returns {HTMLElement} 资源列表组件根节点。 */
     get element() {
       return this.#element;
     }
 
+    /** 重建列表视图；集合和资源状态由调用方管理。
+     * @param {ResourceItem[]} resources 要展示的资源。
+     * @returns {void}
+     */
     render(resources) {
       resources = Array.isArray(resources) ? resources : [];
       this.#list.innerHTML = '';
@@ -1550,6 +1963,11 @@
       }
     }
 
+    /** 订阅列表交互事件。
+     * @param {string} eventName 事件名称。
+     * @param {function(ComponentEvent): void} listener 事件监听函数。
+     * @returns {this} 当前实例，支持链式调用。
+     */
     on(eventName, listener) {
       if (typeof listener !== 'function') {
         throw new TypeError('事件监听器必须是函数');
@@ -1559,6 +1977,9 @@
       return this;
     }
 
+    /** 创建资源列表容器 DOM。
+     * @returns {HTMLElement} 列表组件根节点。
+     */
     #createElement() {
       const container = document.createElement('div');
       container.innerHTML = `
@@ -1569,6 +1990,11 @@
       return container.firstElementChild;
     }
 
+    /** 向对应监听器分发列表事件。
+     * @param {string} eventName 事件名称。
+     * @param {*} detail 事件携带的数据。
+     * @returns {void}
+     */
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
@@ -1576,6 +2002,10 @@
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
+    /** 将资源项点击转换为资源选择切换事件。
+     * @param {MouseEvent} event DOM 点击事件。
+     * @returns {void}
+     */
     #onClick(event) {
       const target = event.target;
       if (!target || !target.closest) return;
@@ -1590,19 +2020,34 @@
     }
   }
 
+  /** 协调资源扫描、选择、下载、打包及各面板子组件。 */
   class MainPanel {
+    /** @type {HTMLElement} 面板根节点。 */
     #element;
+    /** @type {MainPanelHeader} 正则与操作页头组件。 */
     #header;
+    /** @type {MainPanelFooter} 下载操作页脚组件。 */
     #footer;
+    /** @type {MainPanelStatus} 状态与进度组件。 */
     #statusBar;
+    /** @type {ResourceList} 资源列表视图组件。 */
     #resourceList;
+    /** @type {ImageDownloader} 图片下载服务。 */
     #downloader;
+    /** @type {ResourceCollection} 当前页面资源集合。 */
     #resources = new ResourceCollection();
+    /** @type {PageResourceScanner} 页面资源扫描服务。 */
     #resourceScanner = new PageResourceScanner();
+    /** @type {RegexDeriver} 由选中 URL 推导正则的服务。 */
     #regexDeriver = new RegexDeriver();
+    /** @type {ZipCompressor} ZIP32 生成服务。 */
     #zipCompressor = new ZipCompressor();
+    /** @type {boolean} 当前是否存在下载或打包任务。 */
     #downloading = false;
 
+    /** 初始化面板组件并连接组件事件。
+     * @param {ImageDownloader} downloader 图片下载服务。
+     */
     constructor(downloader) {
       this.#downloader = downloader;
       this.#element = this.#createContainer();
@@ -1612,6 +2057,9 @@
       this.#updateStats();
     }
 
+    /** 创建主面板的外层 DOM 容器。
+     * @returns {HTMLElement} 面板根节点。
+     */
     #createContainer() {
       const container = document.createElement('div');
       container.innerHTML = `
@@ -1623,6 +2071,9 @@
       return container.firstElementChild;
     }
 
+    /** 创建并挂载页头、状态栏、列表和页脚子组件。
+     * @returns {void}
+     */
     #createComponents() {
       this.#header = new MainPanelHeader();
       this.#statusBar = new MainPanelStatus();
@@ -1634,6 +2085,9 @@
       this.#element.appendChild(this.#footer.element);
     }
 
+    /** 连接子组件事件与面板业务处理方法。
+     * @returns {void}
+     */
     #bindEvents() {
       this.#resourceList.on('resourceToggle', (event) => {
         if (this.#resources.toggleSelectionAt(event.detail.index)) this.#updateStats();
@@ -1650,14 +2104,24 @@
       this.#footer.on('retryFailed', () => this.#retryFailed());
     }
 
+    /** @returns {HTMLElement} 主面板根节点。 */
     get element() {
       return this.#element;
     }
 
+    /** 更新面板状态提示。
+     * @param {string} text 状态文字。
+     * @param {boolean} [isError=false] 是否显示为错误。
+     * @returns {void}
+     */
     #setStatus(text, isError) {
       this.#statusBar.setStatus(text, isError);
     }
 
+    /** 保存当前站点的正则表达式配置。
+     * @param {string} regex 正则表达式文本。
+     * @returns {void}
+     */
     #saveRegex(regex) {
       const key = REGEX_KEY_PREFIX + getOrigin();
       if (lsSet(key, regex)) {
@@ -1668,12 +2132,19 @@
       }
     }
 
+    /** 更新任务状态，并同步按钮和统计信息。
+     * @param {boolean} downloading 是否正在下载或打包。
+     * @returns {void}
+     */
     #setDownloading(downloading) {
       this.#downloading = downloading;
       this.#footer.setDownloading(downloading);
       this.#updateStats();
     }
 
+    /** 根据资源集合刷新数量统计及失败重试按钮。
+     * @returns {void}
+     */
     #updateStats() {
       const failed = this.#resources.getFailed().length;
       this.#statusBar.setResourceStats(
@@ -1684,10 +2155,16 @@
       this.#footer.setFailedCount(failed, this.#downloading);
     }
 
+    /** 切换主面板的显示状态。
+     * @returns {void}
+     */
     toggle() {
       this.#element.classList.toggle('hidden');
     }
 
+    /** 释放上一次生成的 ZIP 对象 URL。
+     * @returns {void}
+     */
     cleanup() {
       if (state.lastZipUrl) {
         try {
@@ -1697,6 +2174,10 @@
       }
     }
 
+    /** 处理资源项内的单项重试按钮点击。
+     * @param {MouseEvent} event DOM 点击事件。
+     * @returns {void}
+     */
     #onClick(event) {
       const target = event.target;
       if (!target || !target.closest) return;
@@ -1708,6 +2189,10 @@
       }
     }
 
+    /** 编译输入正则并更新资源选择状态。
+     * @param {string} regex 正则表达式文本。
+     * @returns {void}
+     */
     #match(regex) {
       if (this.#downloading) {
         this.#setStatus('下载任务进行中，请稍候', true);
@@ -1731,6 +2216,9 @@
       this.#setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
     }
 
+    /** 根据已选资源推导正则并回填页头输入框。
+     * @returns {void}
+     */
     #reverseDerive() {
       const selected = this.#resources.getSelected();
       if (!selected.length) {
@@ -1750,6 +2238,9 @@
       }
     }
 
+    /** 扫描当前页面并替换资源集合及列表视图。
+     * @returns {Promise<void>} 扫描流程完成后的 Promise。
+     */
     async #reloadResources() {
       if (this.#downloading) {
         this.#setStatus('下载任务进行中，请稍候', true);
@@ -1780,6 +2271,10 @@
       }
     }
 
+    /** 将任务统计和错误条目格式化为 ZIP 内的文本日志。
+     * @param {DownloadLogInfo} info 下载任务统计及诊断记录。
+     * @returns {string} 错误日志文本。
+     */
     #buildErrorLog(info) {
       const lines = [];
       lines.push('漫画图片批量下载错误日志');
@@ -1816,6 +2311,9 @@
       return lines.join('\n');
     }
 
+    /** 启动对所有已选资源的下载任务。
+     * @returns {Promise<void>}
+     */
     async #downloadSelected() {
       if (this.#downloading) return;
       const selected = this.#resources.getSelected();
@@ -1826,6 +2324,9 @@
       await this.#runDownloadTask(selected);
     }
 
+    /** 启动对所有失败资源的重试任务。
+     * @returns {Promise<void>}
+     */
     async #retryFailed() {
       if (this.#downloading) return;
       const failed = this.#resources.getFailed();
@@ -1836,6 +2337,10 @@
       await this.#runDownloadTask(failed);
     }
 
+    /** 重试指定索引且当前失败的资源。
+     * @param {number} index 资源列表中的零基索引。
+     * @returns {Promise<void>}
+     */
     async #retrySingle(index) {
       if (this.#downloading) return;
       const resource = this.#resources.getAt(index);
@@ -1847,6 +2352,10 @@
       await this.#runDownloadTask([resource]);
     }
 
+    /** 执行下载、生成日志与 ZIP，并更新面板进度。
+     * @param {ResourceItem[]} resources 本次任务要下载的资源。
+     * @returns {Promise<void>}
+     */
     async #runDownloadTask(resources) {
       if (this.#downloading) return;
       if (!resources.length) {
@@ -1947,6 +2456,11 @@
       }
     }
 
+    /** 替换旧 ZIP 对象 URL 并在页脚显示新的下载链接。
+     * @param {string} url 新 ZIP 文件的对象 URL。
+     * @param {string} name 下载文件名。
+     * @returns {void}
+     */
     #setDownloadLink(url, name) {
       if (state.lastZipUrl) {
         try {
