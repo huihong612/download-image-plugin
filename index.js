@@ -29,39 +29,11 @@
   const MAX_DIAGNOSTICS = 300;
   const BALL_SIZE = 52;
 
-  const LAZY_ATTRS = [
-    'data-src',
-    'data-original',
-    'data-lazy-src',
-    'data-original-src',
-    'data-url',
-    'data-echo',
-    'data-lazy',
-    'data-img',
-    'data-image',
-    'data-original-image',
-    'data-srcset',
-    'data-lazy-srcset'
-  ];
-
   // ============================================================
   // 基础工具
   // ============================================================
-  function nowIso() {
-    return new Date().toISOString();
-  }
-
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
   function yieldToUI() {
     return new Promise((resolve) => setTimeout(resolve, 0));
-  }
-
-  function clamp(v, min, max) {
-    if (max < min) max = min;
-    return Math.min(max, Math.max(min, v));
   }
 
   function getOrigin() {
@@ -113,9 +85,6 @@
     lastZipUrl: null
   };
 
-  let floatingBall = null;
-  let mainPanel = null;
-
   // ============================================================
   // 诊断错误记录（写入 ZIP 内 error_log.txt）
   // ============================================================
@@ -125,7 +94,7 @@
       state.diagnostics.shift();
     }
     state.diagnostics.push({
-      time: nowIso(),
+      time: new Date().toISOString(),
       stage: stage,
       url: extra.url || '',
       type: type,
@@ -133,74 +102,6 @@
       retryCount: extra.retryCount != null ? extra.retryCount : null,
       result: extra.result || '失败'
     });
-  }
-
-  // ============================================================
-  // 图片 URL 处理
-  // ============================================================
-  function extractCssUrls(cssText) {
-    const out = [];
-    if (!cssText) return out;
-    const re = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
-    let m;
-    while ((m = re.exec(cssText))) {
-      const u = m[2];
-      if (u) out.push(u);
-    }
-    return out;
-  }
-
-  function parseSrcset(srcset) {
-    const out = [];
-    if (!srcset) return out;
-    const parts = String(srcset).split(',');
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i].trim();
-      if (!part) continue;
-      const url = part.split(/\s+/)[0];
-      if (url) out.push(url);
-    }
-    return out;
-  }
-
-  function getExtensionFromContentType(contentType) {
-    const type = String(contentType || '').split(';')[0].trim().toLowerCase();
-    const extensions = {
-      'image/jpeg': 'jpg',
-      'image/jpg': 'jpg',
-      'image/png': 'png',
-      'image/webp': 'webp',
-      'image/gif': 'gif',
-      'image/avif': 'avif',
-      'image/bmp': 'bmp',
-      'image/x-icon': 'ico',
-      'image/vnd.microsoft.icon': 'ico'
-    };
-    return extensions[type] || '';
-  }
-
-  function getExtensionFromImageData(bytes) {
-    if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'jpg';
-    if (
-        bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 &&
-        bytes[2] === 0x4E && bytes[3] === 0x47 && bytes[4] === 0x0D &&
-        bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A
-    ) return 'png';
-    if (bytes.length >= 6) {
-      const signature = String.fromCharCode.apply(null, bytes.subarray(0, 6));
-      if (signature === 'GIF87a' || signature === 'GIF89a') return 'gif';
-    }
-    if (bytes.length >= 12) {
-      const riff = String.fromCharCode.apply(null, bytes.subarray(0, 4));
-      const webp = String.fromCharCode.apply(null, bytes.subarray(8, 12));
-      if (riff === 'RIFF' && webp === 'WEBP') return 'webp';
-      const boxType = String.fromCharCode.apply(null, bytes.subarray(4, 8));
-      const brand = String.fromCharCode.apply(null, bytes.subarray(8, 12));
-      if (boxType === 'ftyp' && (brand === 'avif' || brand === 'avis')) return 'avif';
-    }
-    if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4D) return 'bmp';
-    if (bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) return 'ico';
-    return '';
   }
 
   class ResourceItem {
@@ -415,113 +316,177 @@
       if (!element) return;
       const isSelected = this.#selected;
       if (isSelected && element.getAttribute('data-xh-highlighted') !== 'true') {
-        setStyle(element, { border: '1px solid red', padding: '5px' });
+        this.#setStyle(element, { border: '1px solid red', padding: '5px' });
         element.setAttribute('data-xh-highlighted', 'true');
       } else if (!isSelected && element.getAttribute('data-xh-highlighted') === 'true') {
-        restoreStyle(element, ['border', 'padding']);
+        this.#restoreStyle(element, ['border', 'padding']);
         element.removeAttribute('data-xh-highlighted');
       }
     }
-  }
 
-  function addCandidate(rawUrl, sourceType, map, element) {
-    const resource = new ResourceItem(rawUrl, sourceType, state.resources.length);
-    const normalizedUrl = resource.getNormalizedUrl();
-    if (!normalizedUrl) return;
-    if (map.has(normalizedUrl)) return;
+    #setStyle(element, styles) {
+      if (!element || !styles) return;
 
-    if (element) element.setAttribute('data-xh-id', resource.getId());
-    map.set(normalizedUrl, resource);
-    state.resources.push(resource);
-  }
-
-  // ============================================================
-  // 手动扫描页面
-  // ============================================================
-  async function scanPage() {
-    const map = new Map();
-    state.resources.forEach((resource) => resource.setSelected(false));
-    state.resources = [];
-
-    // document.images 提供页面中的 <img> 集合；全 DOM 遍历仍用于背景图和懒加载属性。
-    const imageElements = new Set(Array.prototype.slice.call(document.images));
-    const elements = document.querySelectorAll('*');
-
-    const ignoreTags = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE']);
-    for (let idx = 0; idx < elements.length; idx++) {
-      const el = elements[idx];
-      const tag = el.tagName;
-      if (ignoreTags.has(tag)) {
-        continue;
+      const backup = {};
+      for (const [key, value] of Object.entries(styles)) {
+        if (element.style[key]) backup[key] = element.style[key];
+        element.style[key] = value;
       }
+      element.setAttribute('data-xh-backup', JSON.stringify(backup));
+    }
 
-      try {
-        // 第一优先级：img 当前使用的地址
-        if (tag === 'IMG' && imageElements.has(el)) {
-          const main = el.currentSrc || el.src || el.getAttribute('src') || '';
-          if (main) addCandidate(main, 'img', map, el);
-        }
+    #restoreStyle(element, keys) {
+      if (!element || !keys || !Array.isArray(keys)) return;
 
-        // 第二优先级：CSS 背景图片（inline + computed）
-        let inlineBg = '';
+      keys.forEach((key) => element.style.removeProperty(key));
+      const backup = JSON.parse(element.getAttribute('data-xh-backup') || '{}');
+      for (const [key, value] of Object.entries(backup)) {
+        element.style[key] = value;
+      }
+      element.removeAttribute('data-xh-backup');
+    }
+  }
+
+  // ============================================================
+  // 页面资源扫描
+  // ============================================================
+  class PageResourceScanner {
+    #lazyAttributes = [
+      'data-src',
+      'data-original',
+      'data-lazy-src',
+      'data-original-src',
+      'data-url',
+      'data-echo',
+      'data-lazy',
+      'data-img',
+      'data-image',
+      'data-original-image',
+      'data-srcset',
+      'data-lazy-srcset'
+    ];
+    #extractCssUrls(cssText) {
+      const out = [];
+      if (!cssText) return out;
+      const re = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
+      let match;
+      while ((match = re.exec(cssText))) {
+        const url = match[2];
+        if (url) out.push(url);
+      }
+      return out;
+    }
+
+    #parseSrcset(srcset) {
+      const out = [];
+      if (!srcset) return out;
+      const parts = String(srcset).split(',');
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i].trim();
+        if (!part) continue;
+        const url = part.split(/\s+/)[0];
+        if (url) out.push(url);
+      }
+      return out;
+    }
+
+    #addCandidate(rawUrl, sourceType, resources, map, element) {
+      const resource = new ResourceItem(rawUrl, sourceType, resources.length);
+      const normalizedUrl = resource.getNormalizedUrl();
+      if (!normalizedUrl || map.has(normalizedUrl)) return;
+
+      if (element) element.setAttribute('data-xh-id', resource.getId());
+      map.set(normalizedUrl, resource);
+      resources.push(resource);
+    }
+
+    async scan(previousResources) {
+      const map = new Map();
+      const resources = [];
+      (previousResources || []).forEach((resource) => resource.setSelected(false));
+
+      // document.images 提供页面中的 <img> 集合；全 DOM 遍历仍用于背景图和懒加载属性。
+      const imageElements = new Set(Array.prototype.slice.call(document.images));
+      const elements = document.querySelectorAll('*');
+      const ignoreTags = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE']);
+
+      for (let idx = 0; idx < elements.length; idx++) {
+        const element = elements[idx];
+        const tag = element.tagName;
+        if (ignoreTags.has(tag)) continue;
+
         try {
-          inlineBg = el.style && el.style.backgroundImage ? el.style.backgroundImage : '';
-        } catch (e) {}
-        if (inlineBg && inlineBg !== 'none' && inlineBg.toLowerCase().indexOf('url(') !== -1) {
-          const urls = extractCssUrls(inlineBg);
-          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css-inline', map, el);
-        }
+          if (tag === 'IMG' && imageElements.has(element)) {
+            const main = element.currentSrc || element.src || element.getAttribute('src') || '';
+            if (main) this.#addCandidate(main, 'img', resources, map, element);
+          }
 
-        let computedBg = '';
-        try {
-          computedBg = getComputedStyle(el).backgroundImage;
-        } catch (e) {}
-        if (computedBg && computedBg !== 'none' && computedBg.toLowerCase().indexOf('url(') !== -1) {
-          const urls = extractCssUrls(computedBg);
-          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css', map, el);
-        }
+          let inlineBg = '';
+          try {
+            inlineBg = element.style && element.style.backgroundImage ? element.style.backgroundImage : '';
+          } catch (e) {}
+          if (inlineBg && inlineBg !== 'none' && inlineBg.toLowerCase().indexOf('url(') !== -1) {
+            const urls = this.#extractCssUrls(inlineBg);
+            for (let i = 0; i < urls.length; i++) {
+              this.#addCandidate(urls[i], 'css-inline', resources, map, element);
+            }
+          }
 
-        // 第三优先级：常见懒加载属性
-        for (let i = 0; i < LAZY_ATTRS.length; i++) {
-          const attr = LAZY_ATTRS[i];
-          if (el.hasAttribute && el.hasAttribute(attr)) {
-            const val = el.getAttribute(attr);
-            if (val) {
-              if (attr.indexOf('srcset') !== -1) {
-                const urls = parseSrcset(val);
-                for (let j = 0; j < urls.length; j++) addCandidate(urls[j], 'lazy-srcset', map, el);
-              } else {
-                addCandidate(val, tag === 'IMG' ? 'lazy-img' : 'lazy', map, el);
+          let computedBg = '';
+          try {
+            computedBg = getComputedStyle(element).backgroundImage;
+          } catch (e) {}
+          if (computedBg && computedBg !== 'none' && computedBg.toLowerCase().indexOf('url(') !== -1) {
+            const urls = this.#extractCssUrls(computedBg);
+            for (let i = 0; i < urls.length; i++) {
+              this.#addCandidate(urls[i], 'css', resources, map, element);
+            }
+          }
+
+          for (let i = 0; i < this.#lazyAttributes.length; i++) {
+            const attr = this.#lazyAttributes[i];
+            if (element.hasAttribute && element.hasAttribute(attr)) {
+              const value = element.getAttribute(attr);
+              if (value) {
+                if (attr.indexOf('srcset') !== -1) {
+                  const urls = this.#parseSrcset(value);
+                  for (let j = 0; j < urls.length; j++) {
+                    this.#addCandidate(urls[j], 'lazy-srcset', resources, map, element);
+                  }
+                } else {
+                  this.#addCandidate(value, tag === 'IMG' ? 'lazy-img' : 'lazy', resources, map, element);
+                }
               }
             }
           }
+
+          if (tag === 'IMG') {
+            const main = element.currentSrc || element.src || element.getAttribute('src') || '';
+            const mainUsable = main && !/^(data:|blob:)/i.test(main.trim());
+            if (!mainUsable && element.getAttribute('srcset')) {
+              const urls = this.#parseSrcset(element.getAttribute('srcset'));
+              for (let i = 0; i < urls.length; i++) {
+                this.#addCandidate(urls[i], 'srcset', resources, map, element);
+              }
+            }
+          } else if (tag === 'SOURCE') {
+            const srcset = element.getAttribute('srcset');
+            if (srcset) {
+              const urls = this.#parseSrcset(srcset);
+              for (let i = 0; i < urls.length; i++) {
+                this.#addCandidate(urls[i], 'srcset', resources, map, element);
+              }
+            }
+          }
+        } catch (e) {
+          addDiagnostic('资源采集', 'DOM 资源提取异常', { result: '跳过' });
         }
 
-        // 第四优先级：srcset 补充
-        if (tag === 'IMG') {
-          const main = el.currentSrc || el.src || el.getAttribute('src') || '';
-          const mainUsable = main && !/^(data:|blob:)/i.test(main.trim());
-          if (!mainUsable && el.getAttribute('srcset')) {
-            const urls = parseSrcset(el.getAttribute('srcset'));
-            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map, el);
-          }
-        } else if (tag === 'SOURCE') {
-          const srcset = el.getAttribute('srcset');
-          if (srcset) {
-            const urls = parseSrcset(srcset);
-            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map, el);
-          }
-        }
-      } catch (e) {
-        addDiagnostic('资源采集', 'DOM 资源提取异常', { result: '跳过' });
+        if (idx > 0 && idx % 200 === 0) await yieldToUI();
       }
 
-      // 大页面扫描时定期让出主线程，避免界面完全卡死
-      if (idx > 0 && idx % 200 === 0) {
-        await yieldToUI();
-      }
+      return resources;
     }
-
   }
 
   // ============================================================
@@ -676,7 +641,6 @@
     }
   }
 
-  const regexDeriver = new RegexDeriver();
 
   // ============================================================
   // CRC32 / DOS 时间 / ZIP32
@@ -894,158 +858,155 @@
     }
   }
 
-  const zipCompressor = new ZipCompressor();
-
-  // ============================================================
-  // 错误日志
-  // ============================================================
-  function buildErrorLog(info) {
-    const lines = [];
-    lines.push('漫画图片批量下载错误日志');
-    lines.push('========================');
-    lines.push('任务开始时间: ' + info.startTime.toISOString());
-    lines.push('任务结束时间: ' + info.endTime.toISOString());
-    lines.push('网站 origin: ' + info.origin);
-    lines.push('资源池总数: ' + info.poolTotal);
-    lines.push('用户选中数量: ' + info.selectedCount);
-    lines.push('下载成功数量: ' + info.successCount);
-    lines.push('下载失败数量: ' + info.failCount);
-    lines.push('ZIP 内图片数量: ' + info.zipImageCount);
-    lines.push('');
-    lines.push('错误记录:');
-
-    if (!info.errors || info.errors.length === 0) {
-      lines.push('无错误记录');
-    } else {
-      for (let i = 0; i < info.errors.length; i++) {
-        const e = info.errors[i];
-        let line = '[' + (e.time || '') + '] 阶段=' + (e.stage || '') +
-            ' | URL=' + (e.url || '(无)') +
-            ' | 类型=' + (e.type || '');
-
-        if (e.httpStatus != null) line += ' | HTTP状态=' + e.httpStatus;
-        if (e.retryCount != null) line += ' | 重试次数=' + e.retryCount;
-        line += ' | 结果=' + (e.result || '');
-        lines.push(line);
-      }
-    }
-
-    lines.push('');
-    lines.push('说明: 日志仅使用标准化 URL（已去除 query 和 hash），不记录 Cookie、Token 等敏感信息。');
-    return lines.join('\n');
-  }
-
   // ============================================================
   // 下载
   // ============================================================
-  async function downloadWithRetry(res, taskErrors) {
-    const maxAttempts = MAX_RETRIES + 1;
+  class ImageDownloader {
+    #sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const controller = new AbortController();
-      let timedOut = false;
-      let failure = null;
-      let buffer = null;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, FETCH_TIMEOUT);
+    #getExtensionFromContentType(contentType) {
+      const type = String(contentType || '').split(';')[0].trim().toLowerCase();
+      const extensions = {
+        'image/jpeg': 'jpg',
+        'image/jpg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp',
+        'image/gif': 'gif',
+        'image/avif': 'avif',
+        'image/bmp': 'bmp',
+        'image/x-icon': 'ico',
+        'image/vnd.microsoft.icon': 'ico'
+      };
+      return extensions[type] || '';
+    }
 
-      try {
-        const response = await fetch(res.getOriginalUrl(), {
-          method: 'GET',
-          signal: controller.signal,
-          credentials: 'same-origin',
-          cache: 'default'
-        });
+    #getExtensionFromImageData(bytes) {
+      if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'jpg';
+      if (
+          bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 &&
+          bytes[2] === 0x4E && bytes[3] === 0x47 && bytes[4] === 0x0D &&
+          bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A
+      ) return 'png';
+      if (bytes.length >= 6) {
+        const signature = String.fromCharCode.apply(null, bytes.subarray(0, 6));
+        if (signature === 'GIF87a' || signature === 'GIF89a') return 'gif';
+      }
+      if (bytes.length >= 12) {
+        const riff = String.fromCharCode.apply(null, bytes.subarray(0, 4));
+        const webp = String.fromCharCode.apply(null, bytes.subarray(8, 12));
+        if (riff === 'RIFF' && webp === 'WEBP') return 'webp';
+        const boxType = String.fromCharCode.apply(null, bytes.subarray(4, 8));
+        const brand = String.fromCharCode.apply(null, bytes.subarray(8, 12));
+        if (boxType === 'ftyp' && (brand === 'avif' || brand === 'avis')) return 'avif';
+      }
+      if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4D) return 'bmp';
+      if (bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) return 'ico';
+      return '';
+    }
 
-        if (!response.ok) {
-          failure = { httpStatus: response.status };
-        } else {
-          buffer = await response.arrayBuffer();
-          if (!res.getExtension()) {
-            const bytes = new Uint8Array(buffer);
-            const ext = getExtensionFromContentType(response.headers.get('Content-Type')) ||
-                getExtensionFromImageData(bytes);
-            res.setExtension(ext);
-            if (!ext) {
-              failure = { name: 'UnsupportedImageTypeError' };
+    async #downloadWithRetry(resource, taskErrors) {
+      const maxAttempts = MAX_RETRIES + 1;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const controller = new AbortController();
+        let timedOut = false;
+        let failure = null;
+        let buffer = null;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, FETCH_TIMEOUT);
+
+        try {
+          const response = await fetch(resource.getOriginalUrl(), {
+            method: 'GET',
+            signal: controller.signal,
+            credentials: 'same-origin',
+            cache: 'default'
+          });
+
+          if (!response.ok) {
+            failure = { httpStatus: response.status };
+          } else {
+            buffer = await response.arrayBuffer();
+            if (!resource.getExtension()) {
+              const bytes = new Uint8Array(buffer);
+              const ext = this.#getExtensionFromContentType(response.headers.get('Content-Type')) ||
+                  this.#getExtensionFromImageData(bytes);
+              resource.setExtension(ext);
+              if (!ext) failure = { name: 'UnsupportedImageTypeError' };
             }
           }
+        } catch (err) {
+          failure = err;
+        } finally {
+          clearTimeout(timer);
         }
-      } catch (err) {
-        failure = err;
-      } finally {
-        clearTimeout(timer);
-      }
 
-      if (!failure) {
-        return { ok: true, buffer: buffer };
-      }
+        if (!failure) return { ok: true, buffer: buffer };
 
-      let errorType;
-      let httpStatus = null;
+        let errorType;
+        let httpStatus = null;
+        if (timedOut || (failure && failure.name === 'AbortError')) {
+          errorType = '下载超时';
+        } else if (failure && failure.httpStatus) {
+          errorType = 'HTTP 请求失败';
+          httpStatus = failure.httpStatus;
+        } else if (failure && failure.name === 'UnsupportedImageTypeError') {
+          errorType = '不支持或无法识别的图片格式';
+        } else if (failure && failure.name === 'TypeError') {
+          // 浏览器无法准确区分 CORS 与其他网络错误，不伪造具体原因
+          errorType = '网络访问异常';
+        } else {
+          errorType = '图片数据读取异常';
+        }
 
-      if (timedOut || (failure && failure.name === 'AbortError')) {
-        errorType = '下载超时';
-      } else if (failure && failure.httpStatus) {
-        errorType = 'HTTP 请求失败';
-        httpStatus = failure.httpStatus;
-      } else if (failure && failure.name === 'UnsupportedImageTypeError') {
-        errorType = '不支持或无法识别的图片格式';
-      } else if (failure && failure.name === 'TypeError') {
-        // 浏览器无法准确区分 CORS 与其他网络错误，不伪造具体原因
-        errorType = '网络访问异常';
-      } else {
-        errorType = '图片数据读取异常';
-      }
-
-      const isLast = attempt === maxAttempts - 1;
-
-      taskErrors.push({
-        time: nowIso(),
-        stage: '下载',
-        url: res.getNormalizedUrl(),
-        type: errorType,
-        httpStatus: httpStatus,
-        retryCount: attempt,
-        result: isLast ? '失败' : '将重试'
-      });
-
-      if (isLast) {
-        return {
-          ok: false,
-          errorType: errorType,
+        const isLast = attempt === maxAttempts - 1;
+        taskErrors.push({
+          time: new Date().toISOString(),
+          stage: '下载',
+          url: resource.getNormalizedUrl(),
+          type: errorType,
           httpStatus: httpStatus,
-          attempts: attempt + 1
-        };
+          retryCount: attempt,
+          result: isLast ? '失败' : '将重试'
+        });
+
+        if (isLast) {
+          return {
+            ok: false,
+            errorType: errorType,
+            httpStatus: httpStatus,
+            attempts: attempt + 1
+          };
+        }
+
+        await this.#sleep(500 * (attempt + 1));
       }
 
-      await sleep(500 * (attempt + 1));
+      return { ok: false, errorType: '未知错误', attempts: maxAttempts };
     }
 
-    return { ok: false, errorType: '未知错误', attempts: maxAttempts };
-  }
+    async #runPool(items, limit, worker) {
+      let next = 0;
+      const count = Math.min(Math.max(1, limit), items.length);
+      const workers = [];
 
-  async function runPool(items, limit, worker) {
-    let next = 0;
-    const count = Math.min(Math.max(1, limit), items.length);
-    const workers = [];
+      for (let w = 0; w < count; w++) {
+        workers.push((async () => {
+          while (true) {
+            const i = next++;
+            if (i >= items.length) break;
+            await worker(items[i], i);
+          }
+        })());
+      }
 
-    for (let w = 0; w < count; w++) {
-      workers.push((async () => {
-        while (true) {
-          const i = next++;
-          if (i >= items.length) break;
-          await worker(items[i], i);
-        }
-      })());
+      await Promise.all(workers);
     }
 
-    await Promise.all(workers);
-  }
-
-  class ImageDownloader {
     async download(resources, concurrency, onProgress) {
       const taskErrors = state.diagnostics.slice();
       const results = new Array(resources.length);
@@ -1053,8 +1014,8 @@
       let failCount = 0;
       let done = 0;
 
-      await runPool(resources, concurrency, async (resource, index) => {
-        const result = await downloadWithRetry(resource, taskErrors);
+      await this.#runPool(resources, concurrency, async (resource, index) => {
+        const result = await this.#downloadWithRetry(resource, taskErrors);
         results[index] = result;
         if (result.ok) successCount++;
         else failCount++;
@@ -1079,50 +1040,6 @@
         failCount: failCount
       };
     }
-  }
-
-  /**
-   * 设置元素样式，仅将原本就存在的旧样式备份到 data-xh-style 中
-   * @param {HTMLElement} el - 目标 DOM 节点
-   * @param {Object} styles - 需要设置的样式对象，如 { color: 'red', fontSize: '20px' }
-   */
-  function setStyle(el, styles) {
-    if (!el || !styles) return;
-
-    const backup = {};
-
-    for (const [key, value] of Object.entries(styles)) {
-      // 只有当元素原本就有这个内联样式时，才写入备份
-      if (el.style[key]) {
-        backup[key] = el.style[key];
-      }
-      // 设置新样式
-      el.style[key] = value;
-    }
-
-    // 覆盖写入备份数据
-    el.setAttribute('data-xh-backup', JSON.stringify(backup));
-  }
-
-  /**
-   * 恢复样式：先移除 keys 指定的样式，再从 data-xh-style 中恢复备份，最后删除备份属性
-   * @param {HTMLElement} el - 目标 DOM 节点
-   * @param {Array<string>} keys - 需要处理的样式属性名数组，如 ['color', 'fontSize']
-   */
-  function restoreStyle(el, keys) {
-    if (!el || !keys || !Array.isArray(keys)) return;
-
-    // 第一步：先移除 keys 指定的所有样式
-    keys.forEach(key => el.style.removeProperty(key));
-
-    // 第二步：把备份中里的旧样式放回去
-    const backup = JSON.parse(el.getAttribute('data-xh-backup') || '{}');
-    for (const [key, value] of Object.entries(backup)) {
-      el.style[key] = value;
-    }
-
-    // 第三步：处理完毕后，直接删除备份属性
-    el.removeAttribute('data-xh-backup');
   }
 
   // ============================================================
@@ -1166,6 +1083,11 @@
       return this;
     }
 
+    #clamp(value, min, max) {
+      if (max < min) max = min;
+      return Math.min(max, Math.max(min, value));
+    }
+
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
@@ -1198,15 +1120,15 @@
         top = Math.max(0, Math.min(160, window.innerHeight - BALL_SIZE - 12));
       }
 
-      left = clamp(left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
-      top = clamp(top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+      left = this.#clamp(left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+      top = this.#clamp(top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
       this.#setPosition(left, top);
     }
 
     #savePosition() {
       const rect = this.#element.getBoundingClientRect();
-      const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
-      const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+      const left = this.#clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+      const top = this.#clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
       lsSet(BALL_POS_KEY, JSON.stringify({ left: left, top: top }));
     }
 
@@ -1224,8 +1146,8 @@
       if (top < snap) top = 0;
       else if (top + BALL_SIZE > vh - snap) top = vh - BALL_SIZE;
 
-      left = clamp(left, 0, Math.max(0, vw - BALL_SIZE));
-      top = clamp(top, 0, Math.max(0, vh - BALL_SIZE));
+      left = this.#clamp(left, 0, Math.max(0, vw - BALL_SIZE));
+      top = this.#clamp(top, 0, Math.max(0, vh - BALL_SIZE));
       this.#setPosition(left, top);
     }
 
@@ -1257,12 +1179,12 @@
       }
       if (!dragState.moved) return;
 
-      const left = clamp(
+      const left = this.#clamp(
           dragState.left + dx,
           0,
           Math.max(0, window.innerWidth - BALL_SIZE)
       );
-      const top = clamp(
+      const top = this.#clamp(
           dragState.top + dy,
           0,
           Math.max(0, window.innerHeight - BALL_SIZE)
@@ -1298,36 +1220,15 @@
 
     #onResize() {
       const rect = this.#element.getBoundingClientRect();
-      const left = clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
-      const top = clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
+      const left = this.#clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
+      const top = this.#clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
       this.#setPosition(left, top);
     }
-  }
-
-  function cleanup() {
-    if (state.lastZipUrl) {
-      try {
-        URL.revokeObjectURL(state.lastZipUrl);
-      } catch (e) {}
-      state.lastZipUrl = null;
-    }
-  }
-
-  function bindEvents() {
-    floatingBall.on('click', () => mainPanel.toggle());
-    window.addEventListener('pagehide', cleanup);
   }
 
   // ============================================================
   // 界面模板与样式
   // ============================================================
-  const HTML_TEMPLATE = `
-    <div class="panel hidden" id="mz-panel">
-      <div class="middle">
-      </div>
-    </div>
-  `;
-
   class MainPanelStatus {
     #element;
     #refs;
@@ -1676,15 +1577,29 @@
     #statusBar;
     #resourceList;
     #downloader;
+    #resourceScanner = new PageResourceScanner();
+    #regexDeriver = new RegexDeriver();
+    #zipCompressor = new ZipCompressor();
     #downloading = false;
 
     constructor(downloader) {
       this.#downloader = downloader;
-      this.#element = this.#createElement();
+      this.#element = this.#createContainer();
       this.#createComponents();
       this.#bindEvents();
       this.#resourceList.load(state.resources);
       this.#updateStats();
+    }
+
+    #createContainer() {
+      const container = document.createElement('div');
+      container.innerHTML = `
+        <div class="panel hidden" id="mz-panel">
+          <div class="middle">
+          </div>
+        </div>
+      `.trim();
+      return container.firstElementChild;
     }
 
     #createComponents() {
@@ -1748,13 +1663,14 @@
       this.#element.classList.toggle('hidden');
     }
 
-    #createElement() {
-      const container = document.createElement('div');
-      container.innerHTML = HTML_TEMPLATE.trim();
-      return container.firstElementChild;
+    cleanup() {
+      if (state.lastZipUrl) {
+        try {
+          URL.revokeObjectURL(state.lastZipUrl);
+        } catch (e) {}
+        state.lastZipUrl = null;
+      }
     }
-
-
 
     #onClick(event) {
       const target = event.target;
@@ -1797,7 +1713,7 @@
       }
 
       try {
-        this.#header.setRegex(regexDeriver.derive(selected.map((resource) => resource.getNormalizedUrl())));
+        this.#header.setRegex(this.#regexDeriver.derive(selected.map((resource) => resource.getNormalizedUrl())));
         this.#setStatus('已生成正则并回填输入框，请点击正向匹配');
       } catch (err) {
         addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
@@ -1818,7 +1734,7 @@
       this.#footer.setReloadDisabled(true);
       try {
         await yieldToUI();
-        await scanPage();
+        state.resources = await this.#resourceScanner.scan(state.resources);
         this.#resourceList.load(state.resources);
         this.#updateStats();
         this.#setStatus(
@@ -1834,6 +1750,42 @@
       } finally {
         this.#footer.setReloadDisabled(this.#downloading);
       }
+    }
+
+    #buildErrorLog(info) {
+      const lines = [];
+      lines.push('漫画图片批量下载错误日志');
+      lines.push('========================');
+      lines.push('任务开始时间: ' + info.startTime.toISOString());
+      lines.push('任务结束时间: ' + info.endTime.toISOString());
+      lines.push('网站 origin: ' + info.origin);
+      lines.push('资源池总数: ' + info.poolTotal);
+      lines.push('用户选中数量: ' + info.selectedCount);
+      lines.push('下载成功数量: ' + info.successCount);
+      lines.push('下载失败数量: ' + info.failCount);
+      lines.push('ZIP 内图片数量: ' + info.zipImageCount);
+      lines.push('');
+      lines.push('错误记录:');
+
+      if (!info.errors || info.errors.length === 0) {
+        lines.push('无错误记录');
+      } else {
+        for (let i = 0; i < info.errors.length; i++) {
+          const error = info.errors[i];
+          let line = '[' + (error.time || '') + '] 阶段=' + (error.stage || '') +
+              ' | URL=' + (error.url || '(无)') +
+              ' | 类型=' + (error.type || '');
+
+          if (error.httpStatus != null) line += ' | HTTP状态=' + error.httpStatus;
+          if (error.retryCount != null) line += ' | 重试次数=' + error.retryCount;
+          line += ' | 结果=' + (error.result || '');
+          lines.push(line);
+        }
+      }
+
+      lines.push('');
+      lines.push('说明: 日志仅使用标准化 URL（已去除 query 和 hash），不记录 Cookie、Token 等敏感信息。');
+      return lines.join('\n');
     }
 
     async #downloadSelected() {
@@ -1913,7 +1865,7 @@
           }
         }
 
-        const logText = buildErrorLog({
+        const logText = this.#buildErrorLog({
           startTime: startTime,
           endTime: new Date(),
           origin: getOrigin(),
@@ -1935,7 +1887,7 @@
           data: new TextEncoder().encode(logText)
         });
 
-        const zipBlob = await zipCompressor.build(
+        const zipBlob = await this.#zipCompressor.build(
             entries,
             (percent) => this.#statusBar.setPackProgress('packing', percent)
         );
@@ -2122,19 +2074,20 @@
   `;
 
   // ============================================================
-  // 创建界面
+  // 初始化
   // ============================================================
-  function createUI() {
+  function init() {
+    const floatingBall = new FloatingBall();
+    const mainPanel = new MainPanel(new ImageDownloader());
+
     const host = document.createElement('div');
     host.id = SCRIPT_ID + '-host';
     host.style.cssText =
         'all: initial; position: fixed; left: 0; top: 0; width: 0; height: 0;' +
         ' z-index: 2147483647; pointer-events: none;';
-
     (document.body || document.documentElement).appendChild(host);
 
     const shadow = host.attachShadow({ mode: 'open' });
-
     const style = document.createElement('style');
     style.textContent = CSS_TEXT;
     shadow.appendChild(style);
@@ -2144,16 +2097,9 @@
     wrap.prepend(floatingBall.element);
     wrap.appendChild(mainPanel.element);
     shadow.appendChild(wrap);
-  }
 
-  // ============================================================
-  // 初始化
-  // ============================================================
-  function init() {
-    floatingBall = new FloatingBall();
-    mainPanel = new MainPanel(new ImageDownloader());
-    createUI();
-    bindEvents();
+    floatingBall.on('click', () => mainPanel.toggle());
+    window.addEventListener('pagehide', () => mainPanel.cleanup());
 
     // 重要：初始化阶段不扫描 DOM，不建立资源池
   }
