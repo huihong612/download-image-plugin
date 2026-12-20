@@ -103,6 +103,230 @@
     });
   }
 
+  class TokenType {}
+
+  const TokenTypes = Object.freeze({
+    FUN: new TokenType(),
+    STR: new TokenType(),
+    VAR: new TokenType(),
+    LPAREN: new TokenType(),
+    RPAREN: new TokenType()
+  });
+
+  class Token {
+    /**
+     * @param {TokenType} type 词法单元类型。
+     * @param {string|null} value 词法单元值。
+     * @param {number} position 词法单元在源表达式中的起始位置。
+     */
+    constructor(type, value, position) {
+      this.type = type;
+      this.value = value;
+      this.position = position;
+    }
+  }
+
+  class FunctionDef {
+    /**
+     * @param {string} name 函数名。
+     * @param {Function} body 按参数顺序执行的函数回调。
+     * @param {number} arity 函数需要的参数数量；默认取回调的参数数量。
+     */
+    constructor(name, body, arity = body.length) {
+      this.name = name;
+      this.arity = arity;
+      this.body = body;
+    }
+  }
+
+  class FunctionObj {
+    /**
+     * @param {FunctionDef} fn 函数定义。
+     * @param {Function[]} args 函数绑定的参数。
+     * @param {boolean} isVar 是否是变量。
+     */
+    constructor(fn, args = [], isVar = false) {
+      this.fn = fn;
+      this.args = args;
+      this.isVar = isVar;
+    }
+  }
+
+  class Tokenizer {
+    /**
+     * @param {string} source 待读取的表达式。
+     * @param {Record<string, FunctionDef>} functions 函数注册表。
+     */
+    constructor(source, functions) {
+      this.#source = source;
+      this.#functions = functions;
+      this.#position = 0;
+    }
+
+    /** @type {string} */
+    #source;
+    /** @type {Record<string, FunctionDef>} */
+    #functions;
+    /** @type {number} */
+    #position;
+    /** @type {Token|null|undefined} */
+    #peekedToken;
+
+    /** @returns {Token|null} 下一个词法单元；若已到末尾则返回 null。 */
+    peek() {
+      if (this.#peekedToken === undefined) this.#peekedToken = this.#readToken();
+      return this.#peekedToken;
+    }
+
+    /** @returns {boolean} 是否仍有未读取的词法单元。 */
+    hasNext() {
+      return this.peek() !== null;
+    }
+
+    /** @returns {Token|null} 读取并返回下一个词法单元。 */
+    next() {
+      const token = this.peek();
+      this.#peekedToken = undefined;
+      return token;
+    }
+
+    /** 从表达式读取下一个词法单元。 */
+    #readToken() {
+      while (this.#position < this.#source.length && /\s/.test(this.#source[this.#position])) {
+        this.#position++;
+      }
+      if (this.#position >= this.#source.length) return null;
+
+      const position = this.#position;
+      const character = this.#source[this.#position++];
+      if (character === '(') return new Token(TokenTypes.LPAREN, null, position);
+      if (character === ')') return new Token(TokenTypes.RPAREN, null, position);
+
+      if (character === '@') {
+        const delimiter = this.#source[this.#position++];
+        if (delimiter === undefined) throw new SyntaxError(`位置 ${position} 的原始字符串缺少分隔符`);
+        const start = this.#position;
+        while (this.#position < this.#source.length && this.#source[this.#position] !== delimiter) {
+          this.#position++;
+        }
+        if (this.#position >= this.#source.length) {
+          throw new SyntaxError(`位置 ${position} 的原始字符串未闭合，结束分隔符为 ${delimiter}`);
+        }
+        const value = this.#source.slice(start, this.#position);
+        this.#position++;
+        return new Token(TokenTypes.STR, value, position);
+      }
+
+      while (this.#position < this.#source.length && !/[\s()]/.test(this.#source[this.#position])) {
+        this.#position++;
+      }
+      const value = this.#source.slice(position, this.#position);
+      if (value.startsWith('$')) return new Token(TokenTypes.VAR, value.slice(1), position);
+      if (Object.hasOwn(this.#functions, value)) return new Token(TokenTypes.FUN, value, position);
+      return new Token(TokenTypes.STR, value, position);
+    }
+  }
+
+  class Parser {
+    /** @param {Record<string, Function>} functions 函数注册表。 */
+    constructor(functions) {
+      this.#functions = this.#createFunctionRegistry(functions);
+    }
+
+    /** @param {Record<string, Function>} functions */
+    #createFunctionRegistry(functions) {
+      /** @type {Record<string, FunctionDef>} */
+      const registry = {};
+      Object.entries(functions).forEach(([name, fn]) => {
+        registry[name] = new FunctionDef(name, fn);
+      });
+      return registry;
+    }
+
+    /** @type {Record<string, FunctionDef>} */
+    #functions;
+
+    /**
+     * 解析当前表达式或括号分组。
+     * @param {Tokenizer} tokenizer 词法分析器。
+     * @param {number|null} openingPosition 所属左括号的位置；顶层解析时为 null。
+     * @returns {function} 表达式计算结果。
+     */
+    #expr(tokenizer, openingPosition = null) {
+      /** @type {FunctionObj[]} */
+      const funBuf = [];
+      /** @type {function[]} */
+      const argBuf = [];
+      let isClosed = false;
+      while (tokenizer.hasNext()) {
+        const token = tokenizer.next();
+        if (token.type === TokenTypes.STR) {
+          const value = token.value;
+          argBuf.push(() => value);
+        } else if (token.type === TokenTypes.FUN) {
+          funBuf.push(new FunctionObj(this.#functions[token.value]));
+        } else if (token.type === TokenTypes.VAR) {
+          const name = token.value;
+          funBuf.push(new FunctionObj(new FunctionDef(name, (ctx) => ctx[name], 0), [], true));
+        } else if (token.type === TokenTypes.LPAREN) {
+          const value = this.#expr(tokenizer, token.position);
+          argBuf.push(value);
+        } else if (token.type === TokenTypes.RPAREN) {
+          if (openingPosition === null) {
+            throw new SyntaxError(`位置 ${token.position} 出现了没有匹配左括号的右括号`);
+          }
+          isClosed = true;
+          break;
+        }
+
+        while (funBuf.length > 0) {
+          const {fn, args, isVar} = funBuf[funBuf.length - 1];
+          if (argBuf.length > 0) {
+            const temp = [];
+            while (argBuf.length > 0 && (args.length + temp.length) < fn.arity) {
+              temp.push(argBuf.pop());
+            }
+            temp.reverse().forEach(value => args.push(value));
+          }
+
+          if (args.length !== fn.arity) break;
+
+          funBuf.pop();
+          const value = function () {
+            if (isVar) return fn.body(this);
+            if (args.length === 0) return fn.body();
+            const argv = args.map(arg => arg.bind(this));
+            return fn.body(...argv);
+          };
+          argBuf.push(value);
+        }
+      }
+      if (openingPosition !== null && !isClosed) {
+        throw new SyntaxError(`位置 ${openingPosition} 的左括号没有闭合`);
+      }
+      if (funBuf.length > 0) {
+        const {fn, args} = funBuf[funBuf.length - 1];
+        throw new SyntaxError(`函数'${fn.name}'参数不足：需要 ${fn.arity} 个参数，当前只有 ${args.length} 个`);
+      }
+      if (argBuf.length !== 1) {
+        throw new SyntaxError(`表达式结果数量错误：预期 1 个值，实际得到 ${argBuf.length} 个`);
+      }
+      return argBuf[0];
+    }
+
+    /**
+     * 编译表达式。
+     * @param {string} source 待解析的表达式。
+     * @returns {Function} 表达式的计算结果。
+     */
+    compile(source) {
+      const tokenizer = new Tokenizer(source, this.#functions);
+      if (!tokenizer.hasNext()) throw new SyntaxError('表达式不能为空');
+      const fn = this.#expr(tokenizer);
+      return ctx => fn.call(ctx);
+    }
+  }
+
   /** @typedef {'pending'|'success'|'failed'|null} DownloadStatus 资源的下载状态。 */
   /** @typedef {{type: string, target: Object, detail: *}} ComponentEvent 组件之间传递的事件对象。 */
   /** @typedef {{name: string, data: Uint8Array|ArrayBuffer}} ZipEntry 待写入 ZIP 的文件条目。 */
@@ -270,9 +494,10 @@
     }
 
     /** 创建资源项 DOM，并绑定预览图事件。
+     * @param {((context: {width: number, height: number}) => boolean)|null} [validate] 资源尺寸校验函数。
      * @returns {HTMLElement} 资源项根节点。
      */
-    createElement() {
+    createElement(validate) {
       const container = document.createElement('div');
       container.innerHTML = `
         <div class="item${this.#selected ? ' selected' : ''}" data-id="${this.#index}">
@@ -296,9 +521,17 @@
       this.#renderDOMHighlight();
 
       if (!this.#thumbnailFailed) {
+        item.hidden = true;
         thumbnail.addEventListener('load', () => {
           if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
           this.#setDimensions(thumbnail.naturalWidth, thumbnail.naturalHeight);
+          if (typeof validate === 'function') {
+            try {
+              item.hidden = !validate({ width: thumbnail.naturalWidth, height: thumbnail.naturalHeight });
+            } catch (error) {
+              // 忽略资源尺寸校验异常，避免中断列表渲染。
+            }
+          }
         });
         thumbnail.addEventListener('error', () => this.#setThumbnailFailed(true));
         thumbnail.src = this.#originalUrl;
@@ -1924,6 +2157,10 @@
   class ResourceList {
     /** @type {HTMLElement} 资源列表组件根节点。 */
     #element;
+    /** @type {HTMLInputElement} 资源尺寸过滤表达式输入框。 */
+    #filterInput;
+    /** @type {Parser} 资源尺寸过滤表达式解析器。 */
+    #parser;
     /** @type {HTMLElement} 实际承载资源项的列表节点。 */
     #list;
     /** @type {Map<string, Set<function(ComponentEvent): void>>} 按事件名保存的监听器集合。 */
@@ -1932,6 +2169,15 @@
     /** 创建列表视图并绑定资源项点击事件。 */
     constructor() {
       this.#element = this.#createElement();
+      this.#filterInput = this.#element.querySelector('.filter-input');
+      this.#parser = new Parser({
+        '>': (a, b) => Number(a()) > Number(b()),
+        '<': (a, b) => Number(a()) < Number(b()),
+        '==': (a, b) => Number(a()) === Number(b()),
+        '!=': (a, b) => Number(a()) !== Number(b()),
+        and: (a, b) => Boolean(a()) && Boolean(b()),
+        or: (a, b) => Boolean(a()) || Boolean(b())
+      });
       this.#list = this.#element.querySelector('.list');
       this.#element.addEventListener('click', this.#onClick.bind(this));
     }
@@ -1949,6 +2195,19 @@
       resources = Array.isArray(resources) ? resources : [];
       this.#list.innerHTML = '';
 
+      let validate = null;
+      const expression = this.#filterInput.value || '($width > 100) and ($height > 100)';
+      this.#filterInput.removeAttribute('aria-invalid');
+      this.#filterInput.title = '';
+      if (expression.trim()) {
+        try {
+          validate = this.#parser.compile(expression);
+        } catch (error) {
+          this.#filterInput.setAttribute('aria-invalid', 'true');
+          this.#filterInput.title = error && error.message ? error.message : '过滤表达式无效';
+        }
+      }
+
       if (resources.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty';
@@ -1957,7 +2216,14 @@
       } else {
         const fragment = document.createDocumentFragment();
         for (let i = 0; i < resources.length; i++) {
-          fragment.appendChild(resources[i].createElement());
+          const item = resources[i].createElement(validate);
+          if (item) fragment.appendChild(item);
+        }
+        if (fragment.childElementCount === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = '没有符合过滤条件的资源。';
+          fragment.appendChild(empty);
         }
         this.#list.appendChild(fragment);
       }
@@ -1983,8 +2249,11 @@
     #createElement() {
       const container = document.createElement('div');
       container.innerHTML = `
-        <div class="list-wrap">
-          <div class="list"></div>
+        <div class="resource-list">
+          <input class="filter-input" type="text" spellcheck="false" placeholder="尺寸过滤，例如 ($width > 1000) and ($height > 500)" aria-label="资源尺寸过滤表达式" />
+          <div class="list-wrap">
+            <div class="list"></div>
+          </div>
         </div>
       `.trim();
       return container.firstElementChild;
@@ -2529,6 +2798,14 @@
       border: 1px solid #aaa;
       font: inherit;
     }
+    .filter-input {
+      width: calc(100% - 16px);
+      margin: 8px;
+      padding: 7px;
+      border: 1px solid #aaa;
+      font: inherit;
+    }
+    .filter-input[aria-invalid="true"] { border-color: #b22; }
     .btn-row, .btn-grid { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .btn-row { margin-top: 6px; }
     .btn-grid { margin-bottom: 6px; }
@@ -2543,6 +2820,7 @@
     }
     .btn:disabled { opacity: .55; cursor: not-allowed; }
     .middle { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+    .resource-list { display: flex; flex: 1; min-height: 0; flex-direction: column; }
     .list-wrap {
       flex: 1;
       min-height: 0;
@@ -2563,6 +2841,7 @@
       user-select: none;
       -webkit-user-select: none;
     }
+    .item[hidden] { display: none; }
     .item.selected { background: #eee; }
     .item .check {
       display: flex;
@@ -2610,7 +2889,7 @@
         height: min(72vh, 600px);
         max-height: calc(100vh - 12px);
       }
-      .regex-input { font-size: 16px; }
+      .regex-input, .filter-input { font-size: 16px; }
       .btn { padding: 8px; }
     }
   `;
