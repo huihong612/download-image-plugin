@@ -21,6 +21,9 @@
   const REGEX_KEY_PREFIX = 'manga_zip_regex_';
   const BALL_POS_KEY = 'manga_zip_ball_pos';
   const SUPPORTED_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'ico']);
+  const IMAGE_SOURCE_TYPES = new Set([
+    'img', 'css-inline', 'css', 'srcset', 'lazy-srcset', 'lazy-img', 'lazy'
+  ]);
   const FETCH_TIMEOUT = 30000;
   const MAX_RETRIES = 2;
   const MAX_DIAGNOSTICS = 300;
@@ -106,7 +109,6 @@
   // ============================================================
   const state = {
     resources: [],
-    originals: [],
     diagnostics: [],
     lastZipUrl: null
   };
@@ -201,52 +203,234 @@
     return '';
   }
 
-  function addCandidate(rawUrl, sourceType, map) {
-    if (!rawUrl) return;
-    const trimmed = String(rawUrl).trim();
-    if (!trimmed) return;
-    if (/^(data:|blob:|javascript:|about:)/i.test(trimmed)) return;
+  class ResourceItem {
+    #index;
+    #originalUrl;
+    #normalizedUrl;
+    #pathname;
+    #ext;
+    #sourceType;
+    #width;
+    #height;
+    #thumbnailFailed;
+    #selected;
+    #downloadStatus;
+    #id;
+    #element = null;
 
-    let parsed;
-    try {
-      parsed = new URL(trimmed, document.baseURI);
-    } catch (e) {
-      // 隐私要求：不记录原始 URL
-      addDiagnostic('资源采集', 'URL 解析异常', { result: '跳过' });
-      return;
+    constructor(rawUrl, sourceType, index) {
+      this.#index = index;
+      this.#sourceType = sourceType || 'unknown';
+      this.#id = randomString(12);
+      this.#width = null;
+      this.#height = null;
+      this.#thumbnailFailed = false;
+      this.#selected = false;
+      this.#downloadStatus = null;
+
+      const trimmed = String(rawUrl || '').trim();
+      if (!trimmed || /^(data:|blob:|javascript:|about:)/i.test(trimmed)) return;
+
+      let parsed;
+      try {
+        parsed = new URL(trimmed, document.baseURI);
+      } catch (e) {
+        // 隐私要求：不记录原始 URL
+        addDiagnostic('资源采集', 'URL 解析异常', { result: '跳过' });
+        return;
+      }
+
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+
+      const extMatch = parsed.pathname.match(/\.([a-zA-Z0-9]+)$/);
+      const detectedExt = extMatch ? extMatch[1].toLowerCase() : '';
+      const imageSource = IMAGE_SOURCE_TYPES.has(this.#sourceType);
+      if (detectedExt && !SUPPORTED_EXTS.has(detectedExt) &&
+          (!imageSource || detectedExt === 'svg')) return;
+
+      this.#originalUrl = parsed.href;
+      this.#normalizedUrl = parsed.origin + parsed.pathname;
+      this.#pathname = parsed.pathname;
+      this.#ext = SUPPORTED_EXTS.has(detectedExt) ? detectedExt : '';
     }
 
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    getOriginalUrl() {
+      return this.#originalUrl;
+    }
 
-    // normalizedUrl：去除 query 和 hash，用于匹配、去重和日志
-    const normalizedUrl = parsed.origin + parsed.pathname;
+    getNormalizedUrl() {
+      return this.#normalizedUrl;
+    }
 
-    const extMatch = parsed.pathname.match(/\.([a-zA-Z0-9]+)$/);
-    const detectedExt = extMatch ? extMatch[1].toLowerCase() : '';
-    const imageSource = sourceType === 'img' || sourceType === 'css-inline' ||
-        sourceType === 'css' || sourceType === 'srcset' || sourceType === 'lazy-srcset' ||
-        sourceType === 'lazy-img' || sourceType === 'lazy';
-    if (detectedExt && !SUPPORTED_EXTS.has(detectedExt) &&
-        (!imageSource || detectedExt === 'svg')) return;
-    const ext = SUPPORTED_EXTS.has(detectedExt) ? detectedExt : '';
+    getExtension() {
+      return this.#ext;
+    }
 
+    isSelected() {
+      return this.#selected;
+    }
+
+    getDownloadStatus() {
+      return this.#downloadStatus;
+    }
+
+    getId() {
+      return this.#id;
+    }
+
+    setExtension(ext) {
+      this.#ext = ext;
+    }
+
+    #setDimensions(width, height) {
+      this.#width = width;
+      this.#height = height;
+      this.#updateDimensionsView();
+    }
+
+    #setThumbnailFailed(failed) {
+      this.#thumbnailFailed = Boolean(failed);
+      if (this.#element) {
+        const thumbnail = this.#element.querySelector('.thumbnail');
+        if (thumbnail) thumbnail.hidden = this.#thumbnailFailed;
+      }
+      this.#updateDimensionsView();
+    }
+
+    setSelected(selected) {
+      this.#selected = Boolean(selected);
+      this.#updateSelectionView();
+      this.#renderDOMHighlight();
+    }
+
+    toggleSelected() {
+      this.setSelected(!this.#selected);
+    }
+
+    setDownloadStatus(status) {
+      this.#downloadStatus = status;
+      this.#updateDownloadStatus();
+    }
+
+    createElement() {
+      const container = document.createElement('div');
+      container.innerHTML = `
+        <div class="item${this.#selected ? ' selected' : ''}" data-id="${this.#index}">
+          <span class="check">${this.#selected ? '✓' : ''}</span>
+          <span class="idx">${String(this.#index + 1).padStart(3, '0')}</span>
+          <img class="thumbnail" alt="" loading="lazy" decoding="async" aria-hidden="true"${this.#thumbnailFailed ? ' hidden' : ''}>
+          <div class="item-details">
+            <span class="url" title="${this.#escapeHtml(this.#normalizedUrl)}">${this.#escapeHtml(this.#pathname || this.#normalizedUrl)}</span>
+            <span class="dimensions">${this.#escapeHtml(this.#getDimensionsText())}</span>
+          </div>
+          <span class="tag">${this.#escapeHtml(this.#sourceType)}</span>
+          <span class="state"></span>
+        </div>
+      `.trim();
+      const item = container.firstElementChild;
+      const thumbnail = item.querySelector('.thumbnail');
+
+      this.#element = item;
+      this.#updateSelectionView();
+      this.#updateDownloadStatus();
+      this.#renderDOMHighlight();
+
+      if (!this.#thumbnailFailed) {
+        thumbnail.addEventListener('load', () => {
+          if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
+          this.#setDimensions(thumbnail.naturalWidth, thumbnail.naturalHeight);
+        });
+        thumbnail.addEventListener('error', () => this.#setThumbnailFailed(true));
+        thumbnail.src = this.#originalUrl;
+      }
+
+      return item;
+    }
+
+    #updateDownloadStatus() {
+      if (!this.#element) return;
+
+      const stateEl = this.#element.querySelector('.state');
+      this.#renderDownloadStatus(stateEl);
+
+      let retry = this.#element.querySelector('.retry-btn');
+      if (this.#downloadStatus === 'failed') {
+        if (!retry) {
+          const container = document.createElement('div');
+          container.innerHTML = `<button class="retry-btn" type="button" data-retry-index="${this.#index}">重试</button>`;
+          this.#element.appendChild(container.firstElementChild);
+        }
+      } else if (retry) {
+        retry.remove();
+      }
+    }
+
+    #escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      })[character]);
+    }
+
+    #getDimensionsText() {
+      return this.#width && this.#height
+          ? this.#width + ' × ' + this.#height + ' px'
+          : (this.#thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
+    }
+
+    #updateDimensionsView() {
+      if (!this.#element) return;
+      const dimensions = this.#element.querySelector('.dimensions');
+      if (dimensions) dimensions.textContent = this.#getDimensionsText();
+    }
+
+    #updateSelectionView() {
+      if (!this.#element) return;
+      this.#element.classList.toggle('selected', this.#selected);
+      const check = this.#element.querySelector('.check');
+      if (check) check.textContent = this.#selected ? '✓' : '';
+    }
+
+    #renderDownloadStatus(stateEl) {
+      stateEl.className = 'state';
+      stateEl.textContent = '';
+
+      if (this.#downloadStatus === 'success') {
+        stateEl.textContent = '成功';
+        stateEl.classList.add('ok');
+      } else if (this.#downloadStatus === 'failed') {
+        stateEl.textContent = '失败';
+        stateEl.classList.add('fail');
+      } else if (this.#downloadStatus === 'pending') {
+        stateEl.textContent = '等待';
+      }
+    }
+
+    #renderDOMHighlight() {
+      if (!this.#id) return;
+      const element = document.querySelector('[data-xh-id="' + this.#id + '"]');
+      if (!element) return;
+      const isSelected = this.#selected;
+      if (isSelected && element.getAttribute('data-xh-highlighted') !== 'true') {
+        setStyle(element, { border: '1px solid red', padding: '5px' });
+        element.setAttribute('data-xh-highlighted', 'true');
+      } else if (!isSelected && element.getAttribute('data-xh-highlighted') === 'true') {
+        restoreStyle(element, ['border', 'padding']);
+        element.removeAttribute('data-xh-highlighted');
+      }
+    }
+  }
+
+  function addCandidate(rawUrl, sourceType, map, element) {
+    const resource = new ResourceItem(rawUrl, sourceType, state.resources.length);
+    const normalizedUrl = resource.getNormalizedUrl();
+    if (!normalizedUrl) return;
     if (map.has(normalizedUrl)) return;
 
-    const resource = {
-      index: state.resources.length,
-      originalUrl: parsed.href, // 保留 query/hash，用于下载
-      normalizedUrl: normalizedUrl,
-      pathname: parsed.pathname,
-      ext: ext,
-      sourceType: sourceType || 'unknown',
-      width: null,
-      height: null,
-      thumbnailFailed: false,
-      selected: false,
-      downloadStatus: null,
-      lastError: null
-    };
-
+    if (element) element.setAttribute('data-xh-id', resource.getId());
     map.set(normalizedUrl, resource);
     state.resources.push(resource);
   }
@@ -256,8 +440,8 @@
   // ============================================================
   async function scanPage() {
     const map = new Map();
+    state.resources.forEach((resource) => resource.setSelected(false));
     state.resources = [];
-    state.originals = [];
 
     // document.images 提供页面中的 <img> 集合；全 DOM 遍历仍用于背景图和懒加载属性。
     const imageElements = new Set(Array.prototype.slice.call(document.images));
@@ -267,8 +451,6 @@
     for (let idx = 0; idx < elements.length; idx++) {
       const el = elements[idx];
       const tag = el.tagName;
-      const length = state.resources.length;
-
       if (ignoreTags.has(tag)) {
         continue;
       }
@@ -277,7 +459,7 @@
         // 第一优先级：img 当前使用的地址
         if (tag === 'IMG' && imageElements.has(el)) {
           const main = el.currentSrc || el.src || el.getAttribute('src') || '';
-          if (main) addCandidate(main, 'img', map);
+          if (main) addCandidate(main, 'img', map, el);
         }
 
         // 第二优先级：CSS 背景图片（inline + computed）
@@ -287,7 +469,7 @@
         } catch (e) {}
         if (inlineBg && inlineBg !== 'none' && inlineBg.toLowerCase().indexOf('url(') !== -1) {
           const urls = extractCssUrls(inlineBg);
-          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css-inline', map);
+          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css-inline', map, el);
         }
 
         let computedBg = '';
@@ -296,7 +478,7 @@
         } catch (e) {}
         if (computedBg && computedBg !== 'none' && computedBg.toLowerCase().indexOf('url(') !== -1) {
           const urls = extractCssUrls(computedBg);
-          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css', map);
+          for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'css', map, el);
         }
 
         // 第三优先级：常见懒加载属性
@@ -307,9 +489,9 @@
             if (val) {
               if (attr.indexOf('srcset') !== -1) {
                 const urls = parseSrcset(val);
-                for (let j = 0; j < urls.length; j++) addCandidate(urls[j], 'lazy-srcset', map);
+                for (let j = 0; j < urls.length; j++) addCandidate(urls[j], 'lazy-srcset', map, el);
               } else {
-                addCandidate(val, tag === 'IMG' ? 'lazy-img' : 'lazy', map);
+                addCandidate(val, tag === 'IMG' ? 'lazy-img' : 'lazy', map, el);
               }
             }
           }
@@ -321,24 +503,17 @@
           const mainUsable = main && !/^(data:|blob:)/i.test(main.trim());
           if (!mainUsable && el.getAttribute('srcset')) {
             const urls = parseSrcset(el.getAttribute('srcset'));
-            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map);
+            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map, el);
           }
         } else if (tag === 'SOURCE') {
           const srcset = el.getAttribute('srcset');
           if (srcset) {
             const urls = parseSrcset(srcset);
-            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map);
+            for (let i = 0; i < urls.length; i++) addCandidate(urls[i], 'srcset', map, el);
           }
         }
       } catch (e) {
         addDiagnostic('资源采集', 'DOM 资源提取异常', { result: '跳过' });
-      }
-
-      // 关联资源和DOM组件
-      if (state.resources.length > length) {
-        const id = Math.random().toString(36).substring(2).padEnd(8, '0').substring(0, 8);
-        el.setAttribute('data-xh-id', id);
-        state.originals.push(id);
       }
 
       // 大页面扫描时定期让出主线程，避免界面完全卡死
@@ -777,7 +952,7 @@
       }, FETCH_TIMEOUT);
 
       try {
-        const response = await fetch(res.originalUrl, {
+        const response = await fetch(res.getOriginalUrl(), {
           method: 'GET',
           signal: controller.signal,
           credentials: 'same-origin',
@@ -788,11 +963,12 @@
           failure = { httpStatus: response.status };
         } else {
           buffer = await response.arrayBuffer();
-          if (!res.ext) {
+          if (!res.getExtension()) {
             const bytes = new Uint8Array(buffer);
-            res.ext = getExtensionFromContentType(response.headers.get('Content-Type')) ||
+            const ext = getExtensionFromContentType(response.headers.get('Content-Type')) ||
                 getExtensionFromImageData(bytes);
-            if (!res.ext) {
+            res.setExtension(ext);
+            if (!ext) {
               failure = { name: 'UnsupportedImageTypeError' };
             }
           }
@@ -829,7 +1005,7 @@
       taskErrors.push({
         time: nowIso(),
         stage: '下载',
-        url: res.normalizedUrl,
+        url: res.getNormalizedUrl(),
         type: errorType,
         httpStatus: httpStatus,
         retryCount: attempt,
@@ -905,20 +1081,6 @@
     }
   }
 
-  // ============================================================
-  // 页面图片高亮
-  // ============================================================
-  function renderDOMElementHighlight(i) {
-    // 更新DOM组件状态
-    const el = document.querySelector(`[data-xh-id='${state.originals[i]}']`); // 尝试获取真实 DOM
-    if (el) {
-      if (state.resources[i].selected) {
-        setStyle(el, {border: '1px solid red', padding: '5px'});
-      } else {
-        restoreStyle(el, ['border', 'padding']);
-      }
-    }
-  }
   /**
    * 设置元素样式，仅将原本就存在的旧样式备份到 data-xh-style 中
    * @param {HTMLElement} el - 目标 DOM 节点
@@ -1435,8 +1597,7 @@
       } else {
         const fragment = document.createDocumentFragment();
         for (let i = 0; i < this.#resources.length; i++) {
-          fragment.appendChild(this.#createItemElement(this.#resources[i], i));
-          renderDOMElementHighlight(i);
+          fragment.appendChild(this.#resources[i].createElement());
         }
         this.#list.appendChild(fragment);
       }
@@ -1447,11 +1608,11 @@
     }
 
     getSelectedItems() {
-      return this.#resources.filter((resource) => resource.selected);
+      return this.#resources.filter((resource) => resource.isSelected());
     }
 
     getFailedItems() {
-      return this.#resources.filter((resource) => resource.downloadStatus === 'failed');
+      return this.#resources.filter((resource) => resource.getDownloadStatus() === 'failed');
     }
 
     selectByRegex(regex) {
@@ -1459,9 +1620,8 @@
       for (let i = 0; i < this.#resources.length; i++) {
         const resource = this.#resources[i];
         regex.lastIndex = 0;
-        resource.selected = regex.test(resource.normalizedUrl);
-        if (resource.selected) matched++;
-        this.#updateSelection(i, resource);
+        resource.setSelected(regex.test(resource.getNormalizedUrl()));
+        if (resource.isSelected()) matched++;
       }
       this.#emit('selection', this.getSelectedItems());
       return matched;
@@ -1476,33 +1636,6 @@
       return this;
     }
 
-    updateItemStatus(resource) {
-      const item = this.#list.querySelector('.item[data-id="' + resource.index + '"]');
-      if (!item) return;
-
-      let stateEl = item.querySelector('.state');
-      if (!stateEl) {
-        stateEl = document.createElement('span');
-        stateEl.className = 'state';
-        item.appendChild(stateEl);
-      }
-      this.#renderDownloadStatus(stateEl, resource.downloadStatus);
-
-      let retry = item.querySelector('.retry-btn');
-      if (resource.downloadStatus === 'failed') {
-        if (!retry) {
-          retry = document.createElement('button');
-          retry.className = 'retry-btn';
-          retry.type = 'button';
-          retry.dataset.retryIndex = String(resource.index);
-          retry.textContent = '重试';
-          item.appendChild(retry);
-        }
-      } else if (retry) {
-        retry.remove();
-      }
-    }
-
     #createElement() {
       const container = document.createElement('div');
       container.innerHTML = `
@@ -1511,101 +1644,6 @@
         </div>
       `.trim();
       return container.firstElementChild;
-    }
-
-    #createItemElement(resource, index) {
-      const item = document.createElement('div');
-      item.className = 'item' + (resource.selected ? ' selected' : '');
-      item.dataset.id = String(index);
-
-      const check = document.createElement('span');
-      check.className = 'check';
-      check.textContent = resource.selected ? '✓' : '';
-
-      const idx = document.createElement('span');
-      idx.className = 'idx';
-      idx.textContent = String(index + 1).padStart(3, '0');
-
-      const thumbnail = document.createElement('img');
-      thumbnail.className = 'thumbnail';
-      thumbnail.alt = '';
-      thumbnail.loading = 'lazy';
-      thumbnail.decoding = 'async';
-      thumbnail.setAttribute('aria-hidden', 'true');
-
-      const details = document.createElement('div');
-      details.className = 'item-details';
-
-      const url = document.createElement('span');
-      url.className = 'url';
-      url.textContent = resource.pathname || resource.normalizedUrl;
-      url.title = resource.normalizedUrl;
-
-      const dimensions = document.createElement('span');
-      dimensions.className = 'dimensions';
-      dimensions.textContent = resource.width && resource.height
-          ? resource.width + ' × ' + resource.height + ' px'
-          : (resource.thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
-
-      details.appendChild(url);
-      details.appendChild(dimensions);
-
-      if (resource.thumbnailFailed) {
-        thumbnail.hidden = true;
-      } else {
-        thumbnail.addEventListener('load', () => {
-          if (!thumbnail.naturalWidth || !thumbnail.naturalHeight) return;
-          resource.width = thumbnail.naturalWidth;
-          resource.height = thumbnail.naturalHeight;
-          dimensions.textContent = resource.width + ' × ' + resource.height + ' px';
-        });
-        thumbnail.addEventListener('error', () => {
-          resource.thumbnailFailed = true;
-          thumbnail.hidden = true;
-          dimensions.textContent = '预览不可用';
-        });
-        thumbnail.src = resource.originalUrl;
-      }
-
-      const tag = document.createElement('span');
-      tag.className = 'tag';
-      tag.textContent = resource.sourceType;
-
-      const stateEl = document.createElement('span');
-      this.#renderDownloadStatus(stateEl, resource.downloadStatus);
-
-      item.appendChild(check);
-      item.appendChild(idx);
-      item.appendChild(thumbnail);
-      item.appendChild(details);
-      item.appendChild(tag);
-      item.appendChild(stateEl);
-
-      if (resource.downloadStatus === 'failed') {
-        const retry = document.createElement('button');
-        retry.className = 'retry-btn';
-        retry.type = 'button';
-        retry.dataset.retryIndex = String(index);
-        retry.textContent = '重试';
-        item.appendChild(retry);
-      }
-
-      return item;
-    }
-
-    #renderDownloadStatus(stateEl, downloadStatus) {
-      stateEl.className = 'state';
-      stateEl.textContent = '';
-
-      if (downloadStatus === 'success') {
-        stateEl.textContent = '成功';
-        stateEl.classList.add('ok');
-      } else if (downloadStatus === 'failed') {
-        stateEl.textContent = '失败';
-        stateEl.classList.add('fail');
-      } else if (downloadStatus === 'pending') {
-        stateEl.textContent = '等待';
-      }
     }
 
     #emit(eventName, detail) {
@@ -1626,19 +1664,8 @@
       const resource = this.#resources[index];
       if (!resource) return;
 
-      resource.selected = !resource.selected;
-      this.#updateSelection(index, resource);
+      resource.toggleSelected();
       this.#emit('selection', this.getSelectedItems());
-    }
-
-    #updateSelection(index, resource) {
-      const item = this.#list.querySelector('.item[data-id="' + index + '"]');
-      if (item) {
-        item.classList.toggle('selected', resource.selected);
-        const check = item.querySelector('.check');
-        if (check) check.textContent = resource.selected ? '✓' : '';
-      }
-      renderDOMElementHighlight(index);
     }
   }
 
@@ -1770,7 +1797,7 @@
       }
 
       try {
-        this.#header.setRegex(regexDeriver.derive(selected.map((resource) => resource.normalizedUrl)));
+        this.#header.setRegex(regexDeriver.derive(selected.map((resource) => resource.getNormalizedUrl())));
         this.#setStatus('已生成正则并回填输入框，请点击正向匹配');
       } catch (err) {
         addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
@@ -1833,7 +1860,7 @@
       if (this.#downloading) return;
       const resource = this.#resourceList.getItems()[index];
       if (!resource) return;
-      if (resource.downloadStatus !== 'failed') {
+      if (resource.getDownloadStatus() !== 'failed') {
         this.#setStatus('该图片当前不是失败状态', true);
         return;
       }
@@ -1851,8 +1878,7 @@
       const startTime = new Date();
       const total = resources.length;
       for (let i = 0; i < total; i++) {
-        resources[i].downloadStatus = 'pending';
-        resources[i].lastError = null;
+        resources[i].setDownloadStatus('pending');
       }
 
       this.#setStatus('开始下载 ' + total + ' 张图片...');
@@ -1868,21 +1894,18 @@
             (progress) => {
               const resource = progress.resource;
               if (progress.result.ok) {
-                resource.downloadStatus = 'success';
-                resource.lastError = null;
+                resource.setDownloadStatus('success');
               } else {
-                resource.downloadStatus = 'failed';
-                resource.lastError = progress.result.errorType;
+                resource.setDownloadStatus('failed');
               }
               this.#statusBar.setDownloadProgress(progress.done, progress.total);
-              this.#resourceList.updateItemStatus(resource);
               this.#updateStats();
             }
         );
 
         const successItems = [];
         for (let i = 0; i < resources.length; i++) {
-          if (resources[i].downloadStatus === 'success' && downloadResult.results[i].buffer) {
+          if (resources[i].getDownloadStatus() === 'success' && downloadResult.results[i].buffer) {
             successItems.push({
               resource: resources[i],
               data: new Uint8Array(downloadResult.results[i].buffer)
@@ -1904,7 +1927,7 @@
 
         this.#setStatus('正在生成 ZIP...');
         const entries = successItems.map((item, index) => ({
-          name: String(index + 1).padStart(3, '0') + '.' + item.resource.ext,
+          name: String(index + 1).padStart(3, '0') + '.' + item.resource.getExtension(),
           data: item.data
         }));
         entries.push({
