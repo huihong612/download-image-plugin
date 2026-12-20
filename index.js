@@ -80,7 +80,6 @@
   // 全局状态
   // ============================================================
   const state = {
-    resources: [],
     diagnostics: [],
     lastZipUrl: null
   };
@@ -155,32 +154,32 @@
       this.#ext = SUPPORTED_EXTS.has(detectedExt) ? detectedExt : '';
     }
 
-    getOriginalUrl() {
+    get originalUrl() {
       return this.#originalUrl;
     }
 
-    getNormalizedUrl() {
+    get normalizedUrl() {
       return this.#normalizedUrl;
     }
 
-    getExtension() {
+    get extension() {
       return this.#ext;
     }
 
-    isSelected() {
+    get selected() {
       return this.#selected;
     }
 
-    getDownloadStatus() {
+    get downloadStatus() {
       return this.#downloadStatus;
     }
 
-    getId() {
+    get id() {
       return this.#id;
     }
 
-    setExtension(ext) {
-      this.#ext = ext;
+    setDetectedExtension(extension) {
+      if (SUPPORTED_EXTS.has(extension)) this.#ext = extension;
     }
 
     #setDimensions(width, height) {
@@ -347,6 +346,55 @@
     }
   }
 
+  class ResourceCollection {
+    #items = [];
+
+    replaceAll(items) {
+      this.#items = Array.isArray(items) ? items : [];
+    }
+
+    clearSelection() {
+      this.#items.forEach((resource) => resource.setSelected(false));
+    }
+
+    getAll() {
+      return this.#items.slice();
+    }
+
+    getAt(index) {
+      return this.#items[index] || null;
+    }
+
+    get count() {
+      return this.#items.length;
+    }
+
+    getSelected() {
+      return this.#items.filter((resource) => resource.selected);
+    }
+
+    getFailed() {
+      return this.#items.filter((resource) => resource.downloadStatus === 'failed');
+    }
+
+    selectMatching(regex) {
+      let matched = 0;
+      this.#items.forEach((resource) => {
+        regex.lastIndex = 0;
+        resource.setSelected(regex.test(resource.normalizedUrl));
+        if (resource.selected) matched++;
+      });
+      return matched;
+    }
+
+    toggleSelectionAt(index) {
+      const resource = this.getAt(index);
+      if (!resource) return false;
+      resource.toggleSelected();
+      return true;
+    }
+  }
+
   // ============================================================
   // 页面资源扫描
   // ============================================================
@@ -392,18 +440,17 @@
 
     #addCandidate(rawUrl, sourceType, resources, map, element) {
       const resource = new ResourceItem(rawUrl, sourceType, resources.length);
-      const normalizedUrl = resource.getNormalizedUrl();
+      const normalizedUrl = resource.normalizedUrl;
       if (!normalizedUrl || map.has(normalizedUrl)) return;
 
-      if (element) element.setAttribute('data-xh-id', resource.getId());
+      if (element) element.setAttribute('data-xh-id', resource.id);
       map.set(normalizedUrl, resource);
       resources.push(resource);
     }
 
-    async scan(previousResources) {
+    async scan() {
       const map = new Map();
       const resources = [];
-      (previousResources || []).forEach((resource) => resource.setSelected(false));
 
       // document.images 提供页面中的 <img> 集合；全 DOM 遍历仍用于背景图和懒加载属性。
       const imageElements = new Set(Array.prototype.slice.call(document.images));
@@ -920,7 +967,7 @@
         }, FETCH_TIMEOUT);
 
         try {
-          const response = await fetch(resource.getOriginalUrl(), {
+          const response = await fetch(resource.originalUrl, {
             method: 'GET',
             signal: controller.signal,
             credentials: 'same-origin',
@@ -931,11 +978,11 @@
             failure = { httpStatus: response.status };
           } else {
             buffer = await response.arrayBuffer();
-            if (!resource.getExtension()) {
+            if (!resource.extension) {
               const bytes = new Uint8Array(buffer);
               const ext = this.#getExtensionFromContentType(response.headers.get('Content-Type')) ||
                   this.#getExtensionFromImageData(bytes);
-              resource.setExtension(ext);
+              resource.setDetectedExtension(ext);
               if (!ext) failure = { name: 'UnsupportedImageTypeError' };
             }
           }
@@ -967,7 +1014,7 @@
         taskErrors.push({
           time: new Date().toISOString(),
           stage: '下载',
-          url: resource.getNormalizedUrl(),
+          url: resource.normalizedUrl,
           type: errorType,
           httpStatus: httpStatus,
           retryCount: attempt,
@@ -1473,7 +1520,6 @@
   class ResourceList {
     #element;
     #list;
-    #resources = [];
     #listeners = new Map();
 
     constructor() {
@@ -1486,46 +1532,22 @@
       return this.#element;
     }
 
-    load(resources) {
-      this.#resources = Array.isArray(resources) ? resources : [];
+    render(resources) {
+      resources = Array.isArray(resources) ? resources : [];
       this.#list.innerHTML = '';
 
-      if (this.#resources.length === 0) {
+      if (resources.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty';
         empty.textContent = '尚未加载资源，请点击重新加载。';
         this.#list.appendChild(empty);
       } else {
         const fragment = document.createDocumentFragment();
-        for (let i = 0; i < this.#resources.length; i++) {
-          fragment.appendChild(this.#resources[i].createElement());
+        for (let i = 0; i < resources.length; i++) {
+          fragment.appendChild(resources[i].createElement());
         }
         this.#list.appendChild(fragment);
       }
-    }
-
-    getItems() {
-      return this.#resources;
-    }
-
-    getSelectedItems() {
-      return this.#resources.filter((resource) => resource.isSelected());
-    }
-
-    getFailedItems() {
-      return this.#resources.filter((resource) => resource.getDownloadStatus() === 'failed');
-    }
-
-    selectByRegex(regex) {
-      let matched = 0;
-      for (let i = 0; i < this.#resources.length; i++) {
-        const resource = this.#resources[i];
-        regex.lastIndex = 0;
-        resource.setSelected(regex.test(resource.getNormalizedUrl()));
-        if (resource.isSelected()) matched++;
-      }
-      this.#emit('selection', this.getSelectedItems());
-      return matched;
     }
 
     on(eventName, listener) {
@@ -1550,7 +1572,8 @@
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
-      Array.from(listeners).forEach((listener) => listener(detail));
+      const event = { type: eventName, target: this, detail: detail };
+      Array.from(listeners).forEach((listener) => listener(event));
     }
 
     #onClick(event) {
@@ -1562,11 +1585,8 @@
       const item = target.closest('.item');
       if (!item || !this.#element.contains(item)) return;
       const index = Number(item.dataset.id);
-      const resource = this.#resources[index];
-      if (!resource) return;
-
-      resource.toggleSelected();
-      this.#emit('selection', this.getSelectedItems());
+      if (!Number.isInteger(index) || index < 0) return;
+      this.#emit('resourceToggle', { index: index });
     }
   }
 
@@ -1577,6 +1597,7 @@
     #statusBar;
     #resourceList;
     #downloader;
+    #resources = new ResourceCollection();
     #resourceScanner = new PageResourceScanner();
     #regexDeriver = new RegexDeriver();
     #zipCompressor = new ZipCompressor();
@@ -1587,7 +1608,7 @@
       this.#element = this.#createContainer();
       this.#createComponents();
       this.#bindEvents();
-      this.#resourceList.load(state.resources);
+      this.#resourceList.render(this.#resources.getAll());
       this.#updateStats();
     }
 
@@ -1614,7 +1635,9 @@
     }
 
     #bindEvents() {
-      this.#resourceList.on('selection', () => this.#updateStats());
+      this.#resourceList.on('resourceToggle', (event) => {
+        if (this.#resources.toggleSelectionAt(event.detail.index)) this.#updateStats();
+      });
       this.#element.addEventListener('click', this.#onClick.bind(this));
 
       this.#header.on('positiveMatch', (event) => this.#match(event.detail.regex));
@@ -1652,10 +1675,12 @@
     }
 
     #updateStats() {
-      const total = this.#resourceList.getItems().length;
-      const selected = this.#resourceList.getSelectedItems().length;
-      const failed = this.#resourceList.getFailedItems().length;
-      this.#statusBar.setResourceStats(total, selected, failed);
+      const failed = this.#resources.getFailed().length;
+      this.#statusBar.setResourceStats(
+          this.#resources.count,
+          this.#resources.getSelected().length,
+          failed
+      );
       this.#footer.setFailedCount(failed, this.#downloading);
     }
 
@@ -1701,19 +1726,20 @@
         return;
       }
 
-      const matched = this.#resourceList.selectByRegex(re);
+      const matched = this.#resources.selectMatching(re);
+      this.#updateStats();
       this.#setStatus('正向匹配完成，选中 ' + matched + ' 张图片');
     }
 
     #reverseDerive() {
-      const selected = this.#resourceList.getSelectedItems();
+      const selected = this.#resources.getSelected();
       if (!selected.length) {
         this.#setStatus('请先选择图片，再进行反向推导', true);
         return;
       }
 
       try {
-        this.#header.setRegex(this.#regexDeriver.derive(selected.map((resource) => resource.getNormalizedUrl())));
+        this.#header.setRegex(this.#regexDeriver.derive(selected.map((resource) => resource.normalizedUrl)));
         this.#setStatus('已生成正则并回填输入框，请点击正向匹配');
       } catch (err) {
         addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
@@ -1734,11 +1760,13 @@
       this.#footer.setReloadDisabled(true);
       try {
         await yieldToUI();
-        state.resources = await this.#resourceScanner.scan(state.resources);
-        this.#resourceList.load(state.resources);
+        this.#resources.clearSelection();
+        this.#updateStats();
+        this.#resources.replaceAll(await this.#resourceScanner.scan());
+        this.#resourceList.render(this.#resources.getAll());
         this.#updateStats();
         this.#setStatus(
-            '已重新加载，资源池共 ' + state.resources.length +
+            '已重新加载，资源池共 ' + this.#resources.count +
             ' 张图片。请点击正向匹配进行筛选。'
         );
       } catch (err) {
@@ -1790,7 +1818,7 @@
 
     async #downloadSelected() {
       if (this.#downloading) return;
-      const selected = this.#resourceList.getSelectedItems();
+      const selected = this.#resources.getSelected();
       if (!selected.length) {
         this.#setStatus('请先选择要下载的图片', true);
         return;
@@ -1800,7 +1828,7 @@
 
     async #retryFailed() {
       if (this.#downloading) return;
-      const failed = this.#resourceList.getFailedItems();
+      const failed = this.#resources.getFailed();
       if (!failed.length) {
         this.#setStatus('没有失败项目', true);
         return;
@@ -1810,9 +1838,9 @@
 
     async #retrySingle(index) {
       if (this.#downloading) return;
-      const resource = this.#resourceList.getItems()[index];
+      const resource = this.#resources.getAt(index);
       if (!resource) return;
-      if (resource.getDownloadStatus() !== 'failed') {
+      if (resource.downloadStatus !== 'failed') {
         this.#setStatus('该图片当前不是失败状态', true);
         return;
       }
@@ -1836,7 +1864,7 @@
       this.#setStatus('开始下载 ' + total + ' 张图片...');
       this.#statusBar.setDownloadProgress(0, total);
       this.#statusBar.setPackProgress('waiting');
-      this.#resourceList.load(this.#resourceList.getItems());
+      this.#resourceList.render(this.#resources.getAll());
       this.#updateStats();
 
       try {
@@ -1857,7 +1885,7 @@
 
         const successItems = [];
         for (let i = 0; i < resources.length; i++) {
-          if (resources[i].getDownloadStatus() === 'success' && downloadResult.results[i].buffer) {
+          if (resources[i].downloadStatus === 'success' && downloadResult.results[i].buffer) {
             successItems.push({
               resource: resources[i],
               data: new Uint8Array(downloadResult.results[i].buffer)
@@ -1869,7 +1897,7 @@
           startTime: startTime,
           endTime: new Date(),
           origin: getOrigin(),
-          poolTotal: this.#resourceList.getItems().length,
+          poolTotal: this.#resources.count,
           selectedCount: total,
           successCount: downloadResult.successCount,
           failCount: downloadResult.failCount,
@@ -1879,7 +1907,7 @@
 
         this.#setStatus('正在生成 ZIP...');
         const entries = successItems.map((item, index) => ({
-          name: String(index + 1).padStart(3, '0') + '.' + item.resource.getExtension(),
+          name: String(index + 1).padStart(3, '0') + '.' + item.resource.extension,
           data: item.data
         }));
         entries.push({
@@ -1914,7 +1942,7 @@
         this.#statusBar.setPackProgress('failed');
       } finally {
         this.#setDownloading(false);
-        this.#resourceList.load(this.#resourceList.getItems());
+        this.#resourceList.render(this.#resources.getAll());
         this.#updateStats();
       }
     }
