@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫画图片批量提取打包
 // @namespace    https://example.local/manga-zip-helper
-// @version      2.3.1
+// @version      2.4.0
 // @description  手动采集当前页面已加载图片，正则筛选，批量下载并打包为包含 error_log.txt 的 ZIP（ZIP32/Store/CRC32 手写实现）
 // @author       -
 // @match        *://*/*
@@ -9,6 +9,8 @@
 // @run-at       document-idle
 // @noframes
 // @license      MIT
+// @downloadURL https://update.greasyfork.org/scripts/611632/%E6%BC%AB%E7%94%BB%E5%9B%BE%E7%89%87%E6%89%B9%E9%87%8F%E6%8F%90%E5%8F%96%E6%89%93%E5%8C%85.user.js
+// @updateURL https://update.greasyfork.org/scripts/611632/%E6%BC%AB%E7%94%BB%E5%9B%BE%E7%89%87%E6%89%B9%E9%87%8F%E6%8F%90%E5%8F%96%E6%89%93%E5%8C%85.meta.js
 // ==/UserScript==
 
 (() => {
@@ -103,7 +105,8 @@
     });
   }
 
-  class TokenType {}
+  class TokenType {
+  }
 
   const TokenTypes = Object.freeze({
     FUN: new TokenType(),
@@ -331,6 +334,7 @@
   /** @typedef {{type: string, target: Object, detail: *}} ComponentEvent 组件之间传递的事件对象。 */
   /** @typedef {{name: string, data: Uint8Array|ArrayBuffer}} ZipEntry 待写入 ZIP 的文件条目。 */
   /** @typedef {{time: string, stage: string, url: string, type: string, httpStatus: number|null, retryCount: number|null, result: string}} DiagnosticEntry 诊断日志条目。 */
+
   /** @typedef {{startTime: Date, endTime: Date, origin: string, poolTotal: number, selectedCount: number, successCount: number, failCount: number, zipImageCount: number, errors: DiagnosticEntry[]}} DownloadLogInfo 下载任务的错误日志统计数据。 */
 
   /** 单个页面资源的状态模型，负责自身列表视图及来源节点高亮。 */
@@ -386,7 +390,7 @@
         parsed = new URL(trimmed, document.baseURI);
       } catch (e) {
         // 隐私要求：不记录原始 URL
-        addDiagnostic('资源采集', 'URL 解析异常', { result: '跳过' });
+        addDiagnostic('资源采集', 'URL 解析异常', {result: '跳过'});
         return;
       }
 
@@ -396,7 +400,7 @@
       const detectedExt = extMatch ? extMatch[1].toLowerCase() : '';
       const imageSource = IMAGE_SOURCE_TYPES.has(this.#sourceType);
       if (detectedExt && !SUPPORTED_EXTS.has(detectedExt) &&
-          (!imageSource || detectedExt === 'svg')) return;
+        (!imageSource || detectedExt === 'svg')) return;
 
       this.#originalUrl = parsed.href;
       this.#normalizedUrl = parsed.origin + parsed.pathname;
@@ -527,7 +531,7 @@
           this.#setDimensions(thumbnail.naturalWidth, thumbnail.naturalHeight);
           if (typeof validate === 'function') {
             try {
-              item.hidden = !validate({ width: thumbnail.naturalWidth, height: thumbnail.naturalHeight });
+              item.hidden = !validate({width: thumbnail.naturalWidth, height: thumbnail.naturalHeight});
             } catch (error) {
               // 忽略资源尺寸校验异常，避免中断列表渲染。
             }
@@ -580,8 +584,8 @@
      */
     #getDimensionsText() {
       return this.#width && this.#height
-          ? this.#width + ' × ' + this.#height + ' px'
-          : (this.#thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
+        ? this.#width + ' × ' + this.#height + ' px'
+        : (this.#thumbnailFailed ? '预览不可用' : '正在读取尺寸…');
     }
 
     /** 将当前尺寸状态同步到资源项 DOM。
@@ -632,7 +636,7 @@
       if (!element) return;
       const isSelected = this.#selected;
       if (isSelected && element.getAttribute('data-xh-highlighted') !== 'true') {
-        this.#setStyle(element, { border: '1px solid red', padding: '5px' });
+        this.#setStyle(element, {border: '1px solid red', padding: '5px'});
         element.setAttribute('data-xh-highlighted', 'true');
       } else if (!isSelected && element.getAttribute('data-xh-highlighted') === 'true') {
         this.#restoreStyle(element, ['border', 'padding']);
@@ -773,6 +777,7 @@
       'data-srcset',
       'data-lazy-srcset'
     ];
+
     /** 从 CSS 文本中提取 url(...) 地址。
      * @param {string} cssText CSS 声明文本。
      * @returns {string[]} 提取出的 URL 列表。
@@ -850,7 +855,8 @@
           let inlineBg = '';
           try {
             inlineBg = element.style && element.style.backgroundImage ? element.style.backgroundImage : '';
-          } catch (e) {}
+          } catch (e) {
+          }
           if (inlineBg && inlineBg !== 'none' && inlineBg.toLowerCase().indexOf('url(') !== -1) {
             const urls = this.#extractCssUrls(inlineBg);
             for (let i = 0; i < urls.length; i++) {
@@ -861,7 +867,8 @@
           let computedBg = '';
           try {
             computedBg = getComputedStyle(element).backgroundImage;
-          } catch (e) {}
+          } catch (e) {
+          }
           if (computedBg && computedBg !== 'none' && computedBg.toLowerCase().indexOf('url(') !== -1) {
             const urls = this.#extractCssUrls(computedBg);
             for (let i = 0; i < urls.length; i++) {
@@ -905,7 +912,7 @@
             }
           }
         } catch (e) {
-          addDiagnostic('资源采集', 'DOM 资源提取异常', { result: '跳过' });
+          addDiagnostic('资源采集', 'DOM 资源提取异常', {result: '跳过'});
         }
 
         if (idx > 0 && idx % 200 === 0) await yieldToUI();
@@ -940,9 +947,9 @@
       if (!nonEmpty.length) return null;
 
       const patterns = [
-        { re: /^\d{4}-\d{2}-\d{2}$/, out: '\\d{4}-\\d{2}-\\d{2}' },
-        { re: /^\d{4}_\d{2}_\d{2}$/, out: '\\d{4}_\\d{2}_\\d{2}' },
-        { re: /^\d{4}\.\d{2}\.\d{2}$/, out: '\\d{4}\\.\\d{2}\\.\\d{2}' }
+        {re: /^\d{4}-\d{2}-\d{2}$/, out: '\\d{4}-\\d{2}-\\d{2}'},
+        {re: /^\d{4}_\d{2}_\d{2}$/, out: '\\d{4}_\\d{2}_\\d{2}'},
+        {re: /^\d{4}\.\d{2}\.\d{2}$/, out: '\\d{4}\\.\\d{2}\\.\\d{2}'}
       ];
 
       for (let i = 0; i < patterns.length; i++) {
@@ -973,17 +980,17 @@
 
       let prefixLen = 0;
       while (
-          prefixLen < minLen &&
-          vals.every((v) => v[prefixLen] === vals[0][prefixLen])
-          ) {
+        prefixLen < minLen &&
+        vals.every((v) => v[prefixLen] === vals[0][prefixLen])
+        ) {
         prefixLen++;
       }
 
       let suffixLen = 0;
       while (
-          suffixLen < minLen - prefixLen &&
-          vals.every((v) => v[v.length - 1 - suffixLen] === vals[0][vals[0].length - 1 - suffixLen])
-          ) {
+        suffixLen < minLen - prefixLen &&
+        vals.every((v) => v[v.length - 1 - suffixLen] === vals[0][vals[0].length - 1 - suffixLen])
+        ) {
         suffixLen++;
       }
 
@@ -1145,7 +1152,7 @@
 
       const time = (hours << 11) | (minutes << 5) | seconds;
       const dateVal = ((year - 1980) << 9) | (month << 5) | day;
-      return { time: time, date: dateVal };
+      return {time: time, date: dateVal};
     }
 
     /** 创建单个文件的 ZIP 本地文件头及中央目录元数据。
@@ -1162,8 +1169,8 @@
       }
 
       const data = entry.data instanceof Uint8Array
-          ? entry.data
-          : new Uint8Array(entry.data);
+        ? entry.data
+        : new Uint8Array(entry.data);
       if (data.length >= this.#zip32Max) {
         throw this.#createError('ZipLimitError', '单个文件超过 ZIP32 大小限制');
       }
@@ -1236,7 +1243,7 @@
         }
       }
 
-      return { chunks: chunks, central: central, offset: offset };
+      return {chunks: chunks, central: central, offset: offset};
     }
 
     /** 为一个文件条目生成 ZIP 中央目录头。
@@ -1293,7 +1300,7 @@
         throw this.#createError('ZipLimitError', 'ZIP Central Directory 超过 ZIP32 限制');
       }
 
-      return { cdStart: cdStart, cdSize: cdSize, offset: offset };
+      return {cdStart: cdStart, cdSize: cdSize, offset: offset};
     }
 
     /** 生成 ZIP 文件末尾的中央目录结束记录。
@@ -1337,15 +1344,15 @@
       const localFiles = await this.#buildLocalFiles(entries, encoder, dos, onProgress);
       const directory = this.#buildCentralDirectory(localFiles.central, localFiles.chunks, localFiles.offset);
       localFiles.chunks.push(this.#createEndOfCentralDirectory(
-          localFiles.central.length,
-          directory.offset,
-          directory.cdStart,
-          directory.cdSize
+        localFiles.central.length,
+        directory.offset,
+        directory.cdStart,
+        directory.cdSize
       ));
 
       if (onProgress) onProgress(100);
 
-      return new Blob(localFiles.chunks, { type: 'application/zip' });
+      return new Blob(localFiles.chunks, {type: 'application/zip'});
     }
   }
 
@@ -1389,9 +1396,9 @@
     #getExtensionFromImageData(bytes) {
       if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'jpg';
       if (
-          bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 &&
-          bytes[2] === 0x4E && bytes[3] === 0x47 && bytes[4] === 0x0D &&
-          bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A
+        bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 &&
+        bytes[2] === 0x4E && bytes[3] === 0x47 && bytes[4] === 0x0D &&
+        bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A
       ) return 'png';
       if (bytes.length >= 6) {
         const signature = String.fromCharCode.apply(null, bytes.subarray(0, 6));
@@ -1437,15 +1444,15 @@
           });
 
           if (!response.ok) {
-            failure = { httpStatus: response.status };
+            failure = {httpStatus: response.status};
           } else {
             buffer = await response.arrayBuffer();
             if (!resource.extension) {
               const bytes = new Uint8Array(buffer);
               const ext = this.#getExtensionFromContentType(response.headers.get('Content-Type')) ||
-                  this.#getExtensionFromImageData(bytes);
+                this.#getExtensionFromImageData(bytes);
               resource.setDetectedExtension(ext);
-              if (!ext) failure = { name: 'UnsupportedImageTypeError' };
+              if (!ext) failure = {name: 'UnsupportedImageTypeError'};
             }
           }
         } catch (err) {
@@ -1454,7 +1461,7 @@
           clearTimeout(timer);
         }
 
-        if (!failure) return { ok: true, buffer: buffer };
+        if (!failure) return {ok: true, buffer: buffer};
 
         let errorType;
         let httpStatus = null;
@@ -1495,7 +1502,7 @@
         await this.#sleep(500 * (attempt + 1));
       }
 
-      return { ok: false, errorType: '未知错误', attempts: maxAttempts };
+      return {ok: false, errorType: '未知错误', attempts: maxAttempts};
     }
 
     /** 以指定并发数执行异步工作函数。
@@ -1637,7 +1644,7 @@
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
-      const event = { type: eventName, target: this, detail: detail };
+      const event = {type: eventName, target: this, detail: detail};
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
@@ -1666,7 +1673,8 @@
             left = pos.left;
             top = pos.top;
           }
-        } catch (e) {}
+        } catch (e) {
+        }
       }
 
       if (left == null || top == null) {
@@ -1686,7 +1694,7 @@
       const rect = this.#element.getBoundingClientRect();
       const left = this.#clamp(rect.left, 0, Math.max(0, window.innerWidth - BALL_SIZE));
       const top = this.#clamp(rect.top, 0, Math.max(0, window.innerHeight - BALL_SIZE));
-      lsSet(BALL_POS_KEY, JSON.stringify({ left: left, top: top }));
+      lsSet(BALL_POS_KEY, JSON.stringify({left: left, top: top}));
     }
 
     /** 将悬浮球吸附到视口边缘并限制在可视区域内。
@@ -1728,7 +1736,8 @@
       };
       try {
         this.#element.setPointerCapture(e.pointerId);
-      } catch (err) {}
+      } catch (err) {
+      }
       e.preventDefault();
     }
 
@@ -1748,14 +1757,14 @@
       if (!dragState.moved) return;
 
       const left = this.#clamp(
-          dragState.left + dx,
-          0,
-          Math.max(0, window.innerWidth - BALL_SIZE)
+        dragState.left + dx,
+        0,
+        Math.max(0, window.innerWidth - BALL_SIZE)
       );
       const top = this.#clamp(
-          dragState.top + dy,
-          0,
-          Math.max(0, window.innerHeight - BALL_SIZE)
+        dragState.top + dy,
+        0,
+        Math.max(0, window.innerHeight - BALL_SIZE)
       );
       this.#setPosition(left, top);
     }
@@ -1769,14 +1778,15 @@
       if (!dragState || e.pointerId !== dragState.pointerId) return;
       try {
         this.#element.releasePointerCapture(e.pointerId);
-      } catch (err) {}
+      } catch (err) {
+      }
       this.#dragState = null;
 
       if (dragState.moved) {
         this.#snapToEdge();
         this.#savePosition();
         const rect = this.#element.getBoundingClientRect();
-        this.#emit('dragend', { left: rect.left, top: rect.top });
+        this.#emit('dragend', {left: rect.left, top: rect.top});
       } else {
         this.#emit('click');
       }
@@ -1790,7 +1800,8 @@
       if (!this.#dragState || e.pointerId !== this.#dragState.pointerId) return;
       try {
         this.#element.releasePointerCapture(e.pointerId);
-      } catch (err) {}
+      } catch (err) {
+      }
       this.#dragState = null;
     }
 
@@ -1965,8 +1976,8 @@
     setFailedCount(count, downloading) {
       this.#refs.retryFailedButton.disabled = downloading || count === 0;
       this.#refs.retryFailedButton.textContent = count > 0
-          ? '重试失败(' + count + ')'
-          : '重试失败';
+        ? '重试失败(' + count + ')'
+        : '重试失败';
     }
 
     /** 展示 ZIP 下载链接并尝试自动触发下载。
@@ -1986,7 +1997,8 @@
 
       try {
         link.click();
-      } catch (e) {}
+      } catch (e) {
+      }
     }
 
     /** 订阅页脚按钮事件。
@@ -2035,7 +2047,7 @@
     #emit(eventName) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
-      const event = { type: eventName, target: this, detail: undefined };
+      const event = {type: eventName, target: this, detail: undefined};
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
@@ -2133,7 +2145,7 @@
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
-      const event = { type: eventName, target: this, detail: detail };
+      const event = {type: eventName, target: this, detail: detail};
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
@@ -2145,7 +2157,7 @@
       const button = event.target.closest && event.target.closest('button');
       if (!button || !this.#element.contains(button)) return;
 
-      const detail = { regex: this.getRegex() };
+      const detail = {regex: this.getRegex()};
       if (button.id === 'mz-match') this.#emit('positiveMatch', detail);
       else if (button.id === 'mz-reverse') this.#emit('reverseDerive', detail);
       else if (button.id === 'mz-close') this.#emit('close');
@@ -2196,7 +2208,7 @@
       this.#list.innerHTML = '';
 
       let validate = null;
-      const expression = this.#filterInput.value || '($width > 100) and ($height > 100)';
+      const expression = this.#filterInput.value;
       this.#filterInput.removeAttribute('aria-invalid');
       this.#filterInput.title = '';
       if (expression.trim()) {
@@ -2267,7 +2279,7 @@
     #emit(eventName, detail) {
       const listeners = this.#listeners.get(eventName);
       if (!listeners) return;
-      const event = { type: eventName, target: this, detail: detail };
+      const event = {type: eventName, target: this, detail: detail};
       Array.from(listeners).forEach((listener) => listener(event));
     }
 
@@ -2285,7 +2297,7 @@
       if (!item || !this.#element.contains(item)) return;
       const index = Number(item.dataset.id);
       if (!Number.isInteger(index) || index < 0) return;
-      this.#emit('resourceToggle', { index: index });
+      this.#emit('resourceToggle', {index: index});
     }
   }
 
@@ -2396,7 +2408,7 @@
       if (lsSet(key, regex)) {
         this.#setStatus('正则表达式已保存');
       } else {
-        addDiagnostic('配置', 'localStorage 写入异常', { result: '失败' });
+        addDiagnostic('配置', 'localStorage 写入异常', {result: '失败'});
         this.#setStatus('保存失败：localStorage 不可用', true);
       }
     }
@@ -2417,9 +2429,9 @@
     #updateStats() {
       const failed = this.#resources.getFailed().length;
       this.#statusBar.setResourceStats(
-          this.#resources.count,
-          this.#resources.getSelected().length,
-          failed
+        this.#resources.count,
+        this.#resources.getSelected().length,
+        failed
       );
       this.#footer.setFailedCount(failed, this.#downloading);
     }
@@ -2438,7 +2450,8 @@
       if (state.lastZipUrl) {
         try {
           URL.revokeObjectURL(state.lastZipUrl);
-        } catch (e) {}
+        } catch (e) {
+        }
         state.lastZipUrl = null;
       }
     }
@@ -2472,10 +2485,10 @@
       try {
         re = new RegExp('^(?:' + regex + ')$');
       } catch (err) {
-        addDiagnostic('正则筛选', '正则表达式异常', { result: '失败' });
+        addDiagnostic('正则筛选', '正则表达式异常', {result: '失败'});
         this.#setStatus(
-            '正则表达式无效：' + (err && err.message ? err.message : '语法错误'),
-            true
+          '正则表达式无效：' + (err && err.message ? err.message : '语法错误'),
+          true
         );
         return;
       }
@@ -2499,10 +2512,10 @@
         this.#header.setRegex(this.#regexDeriver.derive(selected.map((resource) => resource.normalizedUrl)));
         this.#setStatus('已生成正则并回填输入框，请点击正向匹配');
       } catch (err) {
-        addDiagnostic('正则筛选', '反向推导异常', { result: '失败' });
+        addDiagnostic('正则筛选', '反向推导异常', {result: '失败'});
         this.#setStatus(
-            '反向推导失败：' + (err && err.message ? err.message : '未知错误'),
-            true
+          '反向推导失败：' + (err && err.message ? err.message : '未知错误'),
+          true
         );
       }
     }
@@ -2526,14 +2539,14 @@
         this.#resourceList.render(this.#resources.getAll());
         this.#updateStats();
         this.#setStatus(
-            '已重新加载，资源池共 ' + this.#resources.count +
-            ' 张图片。请点击正向匹配进行筛选。'
+          '已重新加载，资源池共 ' + this.#resources.count +
+          ' 张图片。请点击正向匹配进行筛选。'
         );
       } catch (err) {
-        addDiagnostic('资源采集', '页面扫描异常', { result: '失败' });
+        addDiagnostic('资源采集', '页面扫描异常', {result: '失败'});
         this.#setStatus(
-            '采集失败：' + (err && err.message ? err.message : '未知错误'),
-            true
+          '采集失败：' + (err && err.message ? err.message : '未知错误'),
+          true
         );
       } finally {
         this.#footer.setReloadDisabled(this.#downloading);
@@ -2565,8 +2578,8 @@
         for (let i = 0; i < info.errors.length; i++) {
           const error = info.errors[i];
           let line = '[' + (error.time || '') + '] 阶段=' + (error.stage || '') +
-              ' | URL=' + (error.url || '(无)') +
-              ' | 类型=' + (error.type || '');
+            ' | URL=' + (error.url || '(无)') +
+            ' | 类型=' + (error.type || '');
 
           if (error.httpStatus != null) line += ' | HTTP状态=' + error.httpStatus;
           if (error.retryCount != null) line += ' | 重试次数=' + error.retryCount;
@@ -2647,18 +2660,18 @@
 
       try {
         const downloadResult = await this.#downloader.download(
-            resources,
-            this.#footer.getConcurrency(),
-            (progress) => {
-              const resource = progress.resource;
-              if (progress.result.ok) {
-                resource.setDownloadStatus('success');
-              } else {
-                resource.setDownloadStatus('failed');
-              }
-              this.#statusBar.setDownloadProgress(progress.done, progress.total);
-              this.#updateStats();
+          resources,
+          this.#footer.getConcurrency(),
+          (progress) => {
+            const resource = progress.resource;
+            if (progress.result.ok) {
+              resource.setDownloadStatus('success');
+            } else {
+              resource.setDownloadStatus('failed');
             }
+            this.#statusBar.setDownloadProgress(progress.done, progress.total);
+            this.#updateStats();
+          }
         );
 
         const successItems = [];
@@ -2694,27 +2707,27 @@
         });
 
         const zipBlob = await this.#zipCompressor.build(
-            entries,
-            (percent) => this.#statusBar.setPackProgress('packing', percent)
+          entries,
+          (percent) => this.#statusBar.setPackProgress('packing', percent)
         );
         this.#statusBar.setPackProgress('complete');
 
         const zipName = 'manga_' + randomString(8) + '.zip';
         this.#setDownloadLink(URL.createObjectURL(zipBlob), zipName);
         this.#setStatus(
-            '完成：成功 ' + downloadResult.successCount + ' 张，失败 ' +
-            downloadResult.failCount + ' 张。ZIP 已生成。'
+          '完成：成功 ' + downloadResult.successCount + ' 张，失败 ' +
+          downloadResult.failCount + ' 张。ZIP 已生成。'
         );
       } catch (err) {
         if (err && err.name === 'ZipLimitError') {
-          addDiagnostic('ZIP 打包', 'ZIP32 容量限制异常', { result: '失败' });
+          addDiagnostic('ZIP 打包', 'ZIP32 容量限制异常', {result: '失败'});
           this.#setStatus(
-              'ZIP32 容量超限：' + (err.message || '') +
-              '。请减少图片数量后分批下载。',
-              true
+            'ZIP32 容量超限：' + (err.message || '') +
+            '。请减少图片数量后分批下载。',
+            true
           );
         } else {
-          addDiagnostic('ZIP 打包', 'ZIP 生成异常', { result: '失败' });
+          addDiagnostic('ZIP 打包', 'ZIP 生成异常', {result: '失败'});
           this.#setStatus('打包失败：' + (err && err.message ? err.message : '未知错误'), true);
         }
         this.#statusBar.setPackProgress('failed');
@@ -2734,7 +2747,8 @@
       if (state.lastZipUrl) {
         try {
           URL.revokeObjectURL(state.lastZipUrl);
-        } catch (e) {}
+        } catch (e) {
+        }
       }
       state.lastZipUrl = url;
       this.#footer.renderDownloadLink(url, name);
@@ -2904,11 +2918,11 @@
     const host = document.createElement('div');
     host.id = SCRIPT_ID + '-host';
     host.style.cssText =
-        'all: initial; position: fixed; left: 0; top: 0; width: 0; height: 0;' +
-        ' z-index: 2147483647; pointer-events: none;';
+      'all: initial; position: fixed; left: 0; top: 0; width: 0; height: 0;' +
+      ' z-index: 2147483647; pointer-events: none;';
     (document.body || document.documentElement).appendChild(host);
 
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({mode: 'open'});
     const style = document.createElement('style');
     style.textContent = CSS_TEXT;
     shadow.appendChild(style);
@@ -2926,7 +2940,7 @@
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init, { once: true });
+    document.addEventListener('DOMContentLoaded', init, {once: true});
   } else {
     init();
   }
